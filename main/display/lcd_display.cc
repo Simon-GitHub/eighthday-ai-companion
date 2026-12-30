@@ -164,6 +164,8 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
     ESP_LOGI(TAG, "Initialize LVGL port");
     lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
     port_cfg.task_priority = 1;
+    /* LVGL tick 5ms -> 10ms：显示刷新仍为 30fps，减半 tick 定时器中断开销。 */
+    port_cfg.timer_period_ms = 10;
     /* 默认 7KB 栈对 480×480 上的 canvas（ARGB8888 逐像素混合）与长文案排版偏紧，
      * 功能页（学写字画板）在重绘时容易踩爆栈导致重启，这里统一放宽到 12KB。 */
     port_cfg.task_stack = 12 * 1024;

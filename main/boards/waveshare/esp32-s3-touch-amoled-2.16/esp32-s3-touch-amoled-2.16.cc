@@ -220,6 +220,8 @@ private:
     CustomBacklight* backlight_;
     esp_io_expander_handle_t io_expander = NULL;
     PowerSaveTimer* power_save_timer_;
+    esp_timer_handle_t dim_timer_ = nullptr;
+    bool screen_dimmed_ = false;
     std::atomic<bool> screen_sleeping_{false};
     /* 记录本次息屏是否由空闲定时器触发：定时器退出休眠时只恢复自己触发的息屏，
      * 不影响物理 KEY 手动息屏（需由按键/触摸/语音交互恢复）。 */
@@ -246,12 +248,60 @@ private:
         return false;
     }
 
+    /* 空闲 30 秒调暗、60 秒熄屏：仅调暗面板亮度，不关闭语音唤醒与桌面业务。 */
+    static constexpr uint64_t kDimAfterUs = 30ULL * 1000 * 1000;
+    static constexpr uint8_t kDimBrightness = 35;
+
+    /* 任意用户/语音活动：复位 60 秒息屏倒计时与 30 秒调暗定时器，并恢复被调暗的亮度。 */
+    void NoteActivity() {
+        if (power_save_timer_ != nullptr) {
+            power_save_timer_->WakeUp();
+        }
+        if (dim_timer_ != nullptr) {
+            esp_timer_stop(dim_timer_);
+            esp_timer_start_once(dim_timer_, kDimAfterUs);
+        }
+        if (screen_dimmed_) {
+            screen_dimmed_ = false;
+            if (Backlight* backlight = GetBacklight()) {
+                backlight->RestoreBrightness();
+            }
+        }
+    }
+
+    void OnDimTimeout() {
+        /* 定时器回调在 esp_timer 任务，投递到主任务安全操作显示与设置。 */
+        Application::GetInstance().Schedule([this]() {
+            if (screen_sleeping_.load(std::memory_order_acquire) || screen_dimmed_) {
+                return;
+            }
+            Settings wifi_settings("wifi", false);
+            if (!wifi_settings.GetBool("sleep_mode", true)) {
+                return; /* 用户在配网页关闭了自动休眠 */
+            }
+            /* 与 PowerSaveTimer 一致：仅在系统空闲待机时调暗，对话/播报/音乐/提醒期间保持亮度。 */
+            if (!Application::GetInstance().CanEnterSleepMode()) {
+                return;
+            }
+            screen_dimmed_ = true;
+            ESP_LOGI(TAG, "Screen dim to %u%% (idle 30s)", static_cast<unsigned>(kDimBrightness));
+            if (Backlight* backlight = GetBacklight()) {
+                backlight->SetBrightness(kDimBrightness);
+            }
+        });
+    }
+
     /* 息屏/亮屏统一入口：只关显示面板与背光，CPU、语音唤醒与桌面功能继续运行。 */
     void SleepScreen(const char* reason, bool from_idle_timeout) {
         sleep_from_power_save_.store(from_idle_timeout, std::memory_order_release);
         if (screen_sleeping_.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
+        if (dim_timer_ != nullptr) {
+            esp_timer_stop(dim_timer_);
+        }
+        screen_dimmed_ = false;
+        AppUi::SetScreenSleeping(true);
         ESP_LOGI(TAG, "Screen off (%s; wake word remains active)", reason);
         if (Backlight* backlight = GetBacklight()) {
             backlight->SetBrightness(0);
@@ -263,18 +313,37 @@ private:
         if (!screen_sleeping_.exchange(false, std::memory_order_acq_rel)) {
             return;
         }
+        screen_dimmed_ = false;
+        AppUi::SetScreenSleeping(false);
         ESP_LOGI(TAG, "Screen on (%s)", reason);
         if (Backlight* backlight = GetBacklight()) {
             backlight->RestoreBrightness();
         }
+        if (dim_timer_ != nullptr) {
+            esp_timer_stop(dim_timer_);
+            esp_timer_start_once(dim_timer_, kDimAfterUs);
+        }
     }
 
     void InitializePowerSaveTimer() {
+        esp_timer_create_args_t dim_timer_args = {
+            .callback =
+                [](void* arg) {
+                    static_cast<WaveshareEsp32s3TouchAMOLED2inch16*>(arg)->OnDimTimeout();
+                },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "idle_dim_timer",
+            .skip_unhandled_events = true,
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&dim_timer_args, &dim_timer_));
+
         // 仅息屏待机，不自动关机（cpu_max_freq=-1 保持 WakeNet9 语音唤醒与麦克风持续工作）。
         power_save_timer_ = new PowerSaveTimer(-1, 60, -1);
         power_save_timer_->OnEnterSleepMode([this]() {
             if (IsDesktopActive()) {
-                power_save_timer_->WakeUp();
+                /* 本回调运行在 esp_timer 任务，恢复背光/显示需投递到主任务。 */
+                Application::GetInstance().Schedule([this]() { NoteActivity(); });
                 return;
             }
             if (screen_sleeping_.load(std::memory_order_acquire)) {
@@ -293,6 +362,7 @@ private:
             ESP_LOGI(TAG, "Idle auto-shutdown ignored to keep voice wake-up available");
         });
         power_save_timer_->SetEnabled(true);
+        NoteActivity();
     }
 
     void InitializeCodecI2c() {
@@ -338,9 +408,7 @@ private:
     void InitializeButtons() {
         /* BOOT 键（K1 / GPIO0）：保留给 AI 对话——单击开始/结束对话，启动阶段进入配网。 */
         boot_button_.OnClick([this]() {
-            if (power_save_timer_ != nullptr) {
-                power_save_timer_->WakeUp();
-            }
+            NoteActivity();
             if (screen_sleeping_.load(std::memory_order_acquire)) {
                 WakeScreen("BOOT button");
             }
@@ -355,9 +423,7 @@ private:
         /* 独立的用户按键 Key3（GPIO18）：亮屏时单击息屏，息屏时单击亮屏。 */
         key3_button_.OnClick([this]() {
             if (screen_sleeping_.load(std::memory_order_acquire)) {
-                if (power_save_timer_ != nullptr) {
-                    power_save_timer_->WakeUp();
-                }
+                NoteActivity();
                 WakeScreen("Key3 button");
             } else {
                 SleepScreen("Key3 button", false);
@@ -473,9 +539,7 @@ private:
                         return;
                     }
                     Application::GetInstance().Schedule([self, sleeping]() {
-                        if (self->power_save_timer_ != nullptr) {
-                            self->power_save_timer_->WakeUp();
-                        }
+                        self->NoteActivity();
                         if (sleeping) {
                             self->WakeScreen("touch");
                         }
@@ -527,7 +591,10 @@ private:
         bool awaiting_upright_after_flat = false;
         bool sample_logged = false;
         while (true) {
-            vTaskDelay(pdMS_TO_TICKS(100));
+            const bool sleeping = screen_sleeping_.load(std::memory_order_acquire);
+            /* 息屏时把 IMU 轮询从 10Hz 降到 1Hz，且只维护方向/平放状态，
+             * 不触发屏幕旋转和 AppUi 重绘，避免 SPI 全屏刷新耗电。 */
+            vTaskDelay(pdMS_TO_TICKS(sleeping ? 1000 : 100));
             const int64_t now_ms = esp_timer_get_time() / 1000;
             float ax = 0.0f, ay = 0.0f, az = 0.0f;
             if (!gravity_sensor_.ReadAccel(ax, ay, az)) {
@@ -538,6 +605,11 @@ private:
             if (!sample_logged) {
                 sample_logged = true;
                 ESP_LOGI(TAG, "IMU accel sample: ax=%.2f ay=%.2f az=%.2f g", ax, ay, az);
+            }
+            if (sleeping) {
+                tracker.Update(ax, ay, az, now_ms, true);
+                flat_tracker.Update(ax, ay, az, now_ms);
+                continue;
             }
             if (tracker.Update(ax, ay, az, now_ms, touch_pressed_.load())) {
                 ESP_LOGI(TAG, "Gravity orientation -> %d deg", tracker.quadrant() * 90);
@@ -595,19 +667,13 @@ public:
         InitializeTouch();
         InitializeGravityOrientation();
         UiManager::GetInstance().SetActivityCallback([this]() {
-            Application::GetInstance().Schedule([this]() {
-                if (power_save_timer_ != nullptr) {
-                    power_save_timer_->WakeUp();
-                }
-            });
+            Application::GetInstance().Schedule([this]() { NoteActivity(); });
         });
         Application::GetInstance().RegisterStateChangeCallback(
             [this](DeviceState /*old_state*/, DeviceState new_state) {
                 if (new_state != kDeviceStateIdle) {
                     Application::GetInstance().Schedule([this]() {
-                        if (power_save_timer_ != nullptr) {
-                            power_save_timer_->WakeUp();
-                        }
+                        NoteActivity();
                         /* 仅自动息屏允许被语音交互亮屏；物理按键手动息屏需再按物理按键开启。 */
                         if (screen_sleeping_.load(std::memory_order_acquire) &&
                             sleep_from_power_save_.load(std::memory_order_acquire)) {
@@ -659,6 +725,7 @@ public:
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
         if (level != PowerSaveLevel::LOW_POWER) {
             power_save_timer_->WakeUp();
+            Application::GetInstance().Schedule([this]() { NoteActivity(); });
         }
         WifiBoard::SetPowerSaveLevel(level);
     }

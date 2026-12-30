@@ -7729,6 +7729,8 @@ void ScheduleGravityEventProcessing() {
 
 /* ================= 统一业务心跳（500ms） ================= */
 std::atomic<bool> g_theme_external_refresh{false};
+std::atomic<bool> g_screen_sleeping{false};
+std::atomic<bool> g_ui_force_refresh{false};
 void TriggerThemeRebuild();
 
 void AppTick(lv_timer_t*) {
@@ -7739,18 +7741,29 @@ void AppTick(lv_timer_t*) {
     static uint32_t s_tick_count = 0;
     ++s_tick_count;
 
-    RefreshClocks(false);
+    const bool screen_sleeping = g_screen_sleeping.load(std::memory_order_acquire);
+    const bool force_refresh = g_ui_force_refresh.exchange(false, std::memory_order_acq_rel);
+    const bool screen_on = !screen_sleeping || force_refresh;
 
-    /* 每 1 秒采样一次设备状态（减少电池 I2C 读取频率） */
-    static LiveDeviceInfo s_cached_info;
-    if (s_tick_count % 2 == 1) {
-        s_cached_info = QueryDeviceInfo();
-        RefreshStatusBars(s_cached_info);
+    if (screen_on) {
+        RefreshClocks(force_refresh);
     }
 
+    /* 每 1 秒采样一次设备状态；息屏时降到每 10 秒一次以减少电池 I2C 读取，
+     * 亮屏瞬间强制刷新一次，避免状态栏与当前页停留在息屏前的旧值。 */
+    static LiveDeviceInfo s_cached_info;
+    if (force_refresh || (s_tick_count % 2 == 1 &&
+                          (screen_on || s_tick_count % 20 == 1))) {
+        s_cached_info = QueryDeviceInfo();
+        if (screen_on) {
+            RefreshStatusBars(s_cached_info);
+        }
+    }
+
+    /* 闹钟/日常提醒/天气引擎的计时不受息屏影响，继续按真实时间推进。 */
     AlarmApp& alarm = AlarmApp::GetInstance();
     alarm.Tick();
-    if (alarm.Revision() != g_alarm_revision) {
+    if (screen_on && alarm.Revision() != g_alarm_revision) {
         AlarmRender();
     }
 
@@ -7766,13 +7779,17 @@ void AppTick(lv_timer_t*) {
     const std::string page = ui.CurrentPageId();
 
     const int left = weather.SecondsUntilLocalReturn();
-    if (weather.Revision() != g_weather_revision ||
-        (visible && page == "weather" && left != g_weather_return_seconds)) {
+    if (screen_on && (weather.Revision() != g_weather_revision ||
+                      (visible && page == "weather" && left != g_weather_return_seconds))) {
         WeatherRender();
     }
     /* 天气自动新鲜度检查降频到每 10 秒一次，避免 500ms 空跑 */
-    if (s_tick_count % 20 == 2) {
+    if (screen_on && s_tick_count % 20 == 2) {
         weather.RequestRefresh(false);
+    }
+    /* 息屏期间跳过所有屏幕重绘，仅保留后台业务引擎心跳。 */
+    if (!screen_on) {
+        return;
     }
 
     if (visible && page == "home") {
@@ -8141,6 +8158,13 @@ void RequestThemeRefresh() {
         TriggerThemeRebuild();
     }
 #endif
+}
+
+void SetScreenSleeping(bool sleeping) {
+    g_screen_sleeping.store(sleeping, std::memory_order_release);
+    if (!sleeping) {
+        g_ui_force_refresh.store(true, std::memory_order_release);
+    }
 }
 
 void OnGravityOrientationChanged(int quadrant) {
