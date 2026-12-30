@@ -890,10 +890,27 @@ def get_emoji_collection_path(default_emoji_collection, noto_fonts_path, project
     return None
 
 
+def process_ui_body_fonts(ui_body_fonts, noto_fonts_path, assets_dir):
+    """Copy extra full-charset CBIN fonts (e.g. 16/20/30px) into assets for runtime font-size switching."""
+    copied = []
+    if not noto_fonts_path:
+        return copied
+    for name in ui_body_fonts:
+        if not name or not name.endswith('.bin'):
+            continue
+        src = os.path.join(noto_fonts_path, 'cbin', name)
+        if not os.path.exists(src):
+            print(f"Warning: UI body font not found: {src}")
+            continue
+        if copy_file(src, os.path.join(assets_dir, name)):
+            copied.append(name)
+    return copied
+
+
 def build_assets_integrated(wakenet_model_paths, multinet_model_paths, text_font_path,
                             emoji_collection_path, extra_files_path, output_path,
                             multinet_model_info=None, font_bundle_id=None, max_size=None,
-                            idf_target=None):
+                            idf_target=None, ui_body_fonts=None, noto_fonts_path=None):
     """
     Build assets using integrated functions (no external dependencies)
     """
@@ -918,6 +935,12 @@ def build_assets_integrated(wakenet_model_paths, multinet_model_paths, text_font
         text_font = process_text_font(text_font_path, assets_dir) if text_font_path else None
         emoji_collection = process_emoji_collection(emoji_collection_path, assets_dir) if emoji_collection_path else None
         extra_files = process_extra_files(extra_files_path, assets_dir) if extra_files_path else None
+        if extra_files is None:
+            extra_files = []
+        ui_fonts = process_ui_body_fonts(ui_body_fonts, noto_fonts_path, assets_dir) if ui_body_fonts else []
+        for name in ui_fonts:
+            if name not in extra_files:
+                extra_files.append(name)
         
         # Generate index.json
         generate_index_json(assets_dir, srmodels, text_font, emoji_collection, extra_files,
@@ -974,6 +997,7 @@ def main():
     parser.add_argument('--esp_sr_model_path', help='Path to ESP-SR model directory')
     parser.add_argument('--noto_fonts_path', help='Path to noto-fonts component directory')
     parser.add_argument('--extra_files', help='Path to extra files directory to be included in assets')
+    parser.add_argument('--ui_body_fonts', help='Comma-separated CBIN font filenames in cbin/ for runtime font-size switching (e.g. font_noto_sans_common_16_4.bin,font_noto_sans_common_20_4.bin,font_noto_sans_common_30_4.bin)')
     parser.add_argument('--base_assets', help='Replace speech models in an existing custom/Emote assets file')
     parser.add_argument('--name_length', type=int, default=32, help='Base assets filename field length')
     parser.add_argument('--max_size', type=lambda v: int(v, 0), default=None,
@@ -1096,8 +1120,10 @@ def main():
         print(f"Configured speech models in {args.output}")
         return
     
+    ui_body_fonts = [name.strip() for name in args.ui_body_fonts.split(',')] if args.ui_body_fonts else []
+
     # Check if we have anything to build
-    if not wakenet_model_paths and not multinet_model_paths and not text_font_path and not emoji_collection_path and not extra_files_path and not multinet_model_info:
+    if not wakenet_model_paths and not multinet_model_paths and not text_font_path and not emoji_collection_path and not extra_files_path and not multinet_model_info and not ui_body_fonts:
         print("Warning: No assets to build (no SR models, text font, emoji collection, extra files, or custom wake word)")
         # Create an empty assets.bin file
         os.makedirs(os.path.dirname(args.output), exist_ok=True)
@@ -1110,7 +1136,7 @@ def main():
     success = build_assets_integrated(
         wakenet_model_paths, multinet_model_paths, text_font_path, emoji_collection_path,
         extra_files_path, args.output, multinet_model_info, font_bundle_id, args.max_size,
-        idf_target=idf_target)
+        idf_target=idf_target, ui_body_fonts=ui_body_fonts, noto_fonts_path=args.noto_fonts_path)
     
     if not success:
         sys.exit(1)

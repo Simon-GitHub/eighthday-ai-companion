@@ -452,13 +452,16 @@ elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_16)
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_30_4)
     set(BUILTIN_ICON_FONT font_material_symbols_30_4)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
-    # 汉字笔顺/字典数据打进 assets 分区（由 tools/hanzi/build_hanzi_data.py 生成）
-    # 另外把 16px 全量中文字库 font_noto_sans_common_16_4.bin 一起打进 assets：
-    # 内置 16px 字库只覆盖 300 余字，缺字会让文案掉字（如「在线音乐」只剩「在音」）。
+    # 汉字笔顺/字典数据打进 assets 分区（由 tools/hanzi/build_hanzi_data.py 生成）。
+    # 内置 basic 字库只覆盖 300 余字，缺字会让文案掉字（如「在线音乐」只剩「在音」），
+    # 因此把 16px/20px 全量中文字库一并打进 assets；30px 全量字库已作为主题 text_font
+    # （font_noto_sans_common_30_4.bin）打包，特大档直接复用，不重复占空间。
+    # 三档字库供设置页字号切换运行时按需加载。
     # 唤醒模型也是从 assets 里的 srmodels 加载的：重烧 assets 会连同模型一起替换，
     # 本板 sdkconfig 同时选了 wn9_hiesp 与 wn9_nihaoxiaozhi_tts，保证「Hi 乐鑫」和
     # 「你好小智」都能本地唤醒；只选一个会让另一种说法完全无法唤醒。
     set(DEFAULT_ASSETS_EXTRA_FILES "${CMAKE_CURRENT_SOURCE_DIR}/hanzi")
+    set(UI_BODY_FONTS "font_noto_sans_common_16_4.bin,font_noto_sans_common_20_4.bin")
 elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_43C)
     set(BOARD_DIR "waveshare/esp32-s3-touch-amoled-1.43c")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)
@@ -1478,6 +1481,13 @@ function(build_default_assets_bin)
 
     list(APPEND BUILD_ARGS "--esp_sr_model_path" "${ESP_SR_MODEL_PATH}")
     list(APPEND BUILD_ARGS "--noto_fonts_path" "${NOTO_FONTS_PATH}")
+    if(UI_BODY_FONTS)
+        list(APPEND BUILD_ARGS "--ui_body_fonts" "${UI_BODY_FONTS}")
+        string(REPLACE "," ";" _ui_font_list "${UI_BODY_FONTS}")
+        foreach(_ui_font ${_ui_font_list})
+            list(APPEND DEFAULT_ASSETS_DEPENDENCIES "${NOTO_FONTS_PATH}/cbin/${_ui_font}")
+        endforeach()
+    endif()
 
     # Enforce assets.bin fits the flash partition (e.g. ESP-HI 4MB map uses 1MB assets).
     partition_table_get_partition_info(assets_partition_size "--partition-name assets" "size")

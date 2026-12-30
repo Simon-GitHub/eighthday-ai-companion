@@ -417,6 +417,9 @@ SchoolPlan RoutineApp::GetSchoolPlan() const {
 void RoutineApp::SetSchoolEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     school_.enabled = enabled;
+    if (!enabled && active_prompt_.kind == TriggerKind::kSchoolStep) {
+        active_prompt_ = ActivePrompt{};
+    }
     SaveLocked();
     ++revision_;
 }

@@ -31,14 +31,12 @@ std::string StatusText(const TimerApp::Snapshot& snapshot) {
         if (overdue_min <= 0) {
             return "【实时状态】计时器「" + task +
                    "」刚刚已经结束（00:00），时间到了！请立刻明确语音提醒用户「" + task +
-                   "」时间已到，并询问是要关闭计时器还是再延长时间。"
-                   "严禁说继续玩或自己调用关闭/延长工具，说完等待用户回答。";
+                   "」时间已到。只做结束播报，严禁反问，不要询问是否关闭计时器、延长时间或再定一个计时器，也不要调用关闭/延长工具，说完等待用户操作。";
         }
         return "【实时状态】计时器「" + task + "」已经超时 " + std::to_string(overdue_min) +
                " 分钟了（第 " + std::to_string(snapshot.reminder_count) +
                " 次提醒）！请立刻语音提醒用户已经超时 " + std::to_string(overdue_min) +
-               " 分钟，再次询问要关闭计时器还是延长时间。"
-               "严禁说继续玩或自己调用关闭/延长工具，说完等待用户回答。";
+               " 分钟，只做超时播报，严禁反问，不要询问是否关闭计时器、延长时间或再定一个计时器，也不要调用关闭/延长工具。";
     }
     if (snapshot.running && snapshot.warned) {
         return "【实时状态】计时器「" + task + "」快结束了，还剩 " +
@@ -138,8 +136,7 @@ void RegisterTimerTools(Registry& registry) {
 
     registry.Add(Tool{
         "self.timer.acknowledge",
-        "关闭已结束的计时器并停止后续每分钟超时提醒。当小智问「要不要关闭计时器」后，"
-        "用户回答「关闭」「关闭计时器」「要」「好」「知道了」「不用提醒了」「不玩了」「停止提醒」"
+        "关闭已结束的计时器并停止后续每分钟超时提醒。当用户说「关闭」「关闭计时器」「要」「好」「知道了」「不用提醒了」「不玩了」「停止提醒」"
         "时必须调用本工具。",
         {},
         [](const Args&) -> Result {

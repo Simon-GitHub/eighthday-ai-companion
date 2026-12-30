@@ -59,7 +59,7 @@ int ResolveThemeIndex(const std::string& raw) {
         return q[0] - '0';
     }
     if (ContainsAny(q, {"暗黑活力橙", "活力橙", "暗黑", "深色", "黑橙", "黑色", "黑", "暗", "夜间",
-                        "dark", "black", "orange", "橙"})) {
+                        "默认", "dark", "black", "orange", "橙"})) {
         return static_cast<int>(ui_theme::ThemeId::kDarkOrange);
     }
     if (ContainsAny(q, {"极简高级灰", "高级灰", "极简灰", "灰色", "灰", "极简", "商务", "gray",
@@ -79,7 +79,7 @@ int ResolveThemeIndex(const std::string& raw) {
         return static_cast<int>(ui_theme::ThemeId::kPeachApricot);
     }
     if (ContainsAny(q, {"鼠尾草浅绿", "鼠尾草", "浅绿", "绿色", "绿", "浅色", "亮色", "明亮",
-                        "默认", "清新", "light", "green", "sage", "default"})) {
+                        "清新", "light", "green", "sage"})) {
         return static_cast<int>(ui_theme::ThemeId::kSageGreen);
     }
     return -1;
@@ -91,8 +91,8 @@ void RegisterThemeTools(Registry& registry) {
     registry.Add(Tool{
         "self.screen.set_theme",
         "切换或查询屏幕界面主题（共 6 套，自动保存到 NVS 断电不丢失）："
-        "0 鼠尾草浅绿（默认浅色）、1 晨曦蜜桃杏（暖橘粉）、2 奶油暖阳黄（黄色）、"
-        "3 柔雾晴空蓝（蓝色）、4 极简高级灰（深灰顶栏）、5 暗黑活力橙（暗黑/深色模式）。"
+        "0 鼠尾草浅绿（浅色）、1 晨曦蜜桃杏（暖橘粉）、2 奶油暖阳黄（黄色）、"
+        "3 柔雾晴空蓝（蓝色）、4 极简高级灰（深灰顶栏）、5 暗黑活力橙（默认，暗黑/深色模式）。"
         "theme "
         "可填主题名/"
         "颜色词（如「暗黑活力橙」「深色」「高级灰」「晴空蓝」「暖阳黄」「蜜桃杏」「浅绿」「浅色」）"

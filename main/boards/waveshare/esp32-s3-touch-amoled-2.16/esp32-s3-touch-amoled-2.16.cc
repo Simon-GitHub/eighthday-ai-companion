@@ -15,6 +15,7 @@
 #include "mcp_server_adapter.h"
 #include "music_app.h"
 #include "power_save_timer.h"
+#include "qmi8658_gravity.h"
 #include "routine_app.h"
 #include "timer_app.h"
 #include "ui_manager.h"
@@ -23,6 +24,9 @@
 #include <driver/spi_master.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_log.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <wifi_manager.h>
 #include "esp_io_expander_tca9554.h"
 #include "settings.h"
@@ -148,6 +152,25 @@ public:
                                          : nullptr;
         AppUi::Initialize(lv_screen_active(), page_font);
     }
+
+    /* 按重力象限切换显示方向：由 CO5300 MADCTL 硬件旋转整屏（480×480 方形不改变分辨率），
+     * LVGL 会按显示旋转自动换算触摸坐标，无需重排页面控件。 */
+    void SetUIRotationQuadrant(int quadrant) {
+        if (display_ == nullptr) {
+            return;
+        }
+        static const lv_display_rotation_t kRotationMap[4] = {
+            LV_DISPLAY_ROTATION_0, LV_DISPLAY_ROTATION_90, LV_DISPLAY_ROTATION_180,
+            LV_DISPLAY_ROTATION_270};
+        DisplayLockGuard lock(this);
+        const lv_display_rotation_t rotation = kRotationMap[quadrant & 3];
+        if (lv_display_get_rotation(display_) == rotation) {
+            return;
+        }
+        lv_display_set_rotation(display_, rotation);
+        /* 硬件旋转后整屏按新方向重绘一次。 */
+        lv_obj_invalidate(lv_screen_active());
+    }
 };
 
 class CustomBacklight : public Backlight {
@@ -192,11 +215,17 @@ private:
     i2c_master_bus_handle_t i2c_bus_;
     Pmic* pmic_ = nullptr;
     Button boot_button_;
+    Button key3_button_;
     CustomLcdDisplay* display_;
     CustomBacklight* backlight_;
     esp_io_expander_handle_t io_expander = NULL;
     PowerSaveTimer* power_save_timer_;
     std::atomic<bool> screen_sleeping_{false};
+    /* 记录本次息屏是否由空闲定时器触发：定时器退出休眠时只恢复自己触发的息屏，
+     * 不影响物理 KEY 手动息屏（需由按键/触摸/语音交互恢复）。 */
+    std::atomic<bool> sleep_from_power_save_{false};
+    Qmi8658GravitySensor gravity_sensor_;
+    std::atomic<bool> touch_pressed_{false};
 
     bool IsDesktopActive() const {
         const auto timer = TimerApp::GetInstance().Get();
@@ -217,6 +246,29 @@ private:
         return false;
     }
 
+    /* 息屏/亮屏统一入口：只关显示面板与背光，CPU、语音唤醒与桌面功能继续运行。 */
+    void SleepScreen(const char* reason, bool from_idle_timeout) {
+        sleep_from_power_save_.store(from_idle_timeout, std::memory_order_release);
+        if (screen_sleeping_.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        ESP_LOGI(TAG, "Screen off (%s; wake word remains active)", reason);
+        if (Backlight* backlight = GetBacklight()) {
+            backlight->SetBrightness(0);
+        }
+    }
+
+    void WakeScreen(const char* reason) {
+        sleep_from_power_save_.store(false, std::memory_order_release);
+        if (!screen_sleeping_.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
+        ESP_LOGI(TAG, "Screen on (%s)", reason);
+        if (Backlight* backlight = GetBacklight()) {
+            backlight->RestoreBrightness();
+        }
+    }
+
     void InitializePowerSaveTimer() {
         // 仅息屏待机，不自动关机（cpu_max_freq=-1 保持 WakeNet9 语音唤醒与麦克风持续工作）。
         power_save_timer_ = new PowerSaveTimer(-1, 60, -1);
@@ -225,14 +277,15 @@ private:
                 power_save_timer_->WakeUp();
                 return;
             }
-            screen_sleeping_.store(true);
-            ESP_LOGI(TAG, "Entering black-screen standby (wake word remains active)");
-            GetBacklight()->SetBrightness(0);
+            if (screen_sleeping_.load(std::memory_order_acquire)) {
+                return; /* 已被物理 KEY 手动息屏，保持息屏 */
+            }
+            SleepScreen("idle timeout", true);
         });
         power_save_timer_->OnExitSleepMode([this]() {
-            screen_sleeping_.store(false);
-            ESP_LOGI(TAG, "Waking screen from black-screen standby");
-            GetBacklight()->RestoreBrightness();
+            if (sleep_from_power_save_.load(std::memory_order_acquire)) {
+                WakeScreen("idle timeout end");
+            }
         });
         power_save_timer_->OnShutdownRequest([this]() {
             // 桌面助手不允许空闲自动断电，避免黑屏后无法语音唤醒；如需彻底关机可长按机身电源键 4
@@ -283,9 +336,13 @@ private:
     }
 
     void InitializeButtons() {
+        /* BOOT 键（K1 / GPIO0）：保留给 AI 对话——单击开始/结束对话，启动阶段进入配网。 */
         boot_button_.OnClick([this]() {
             if (power_save_timer_ != nullptr) {
                 power_save_timer_->WakeUp();
+            }
+            if (screen_sleeping_.load(std::memory_order_acquire)) {
+                WakeScreen("BOOT button");
             }
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
@@ -293,6 +350,18 @@ private:
                 return;
             }
             app.ToggleChatState();
+        });
+
+        /* 独立的用户按键 Key3（GPIO18）：亮屏时单击息屏，息屏时单击亮屏。 */
+        key3_button_.OnClick([this]() {
+            if (screen_sleeping_.load(std::memory_order_acquire)) {
+                if (power_save_timer_ != nullptr) {
+                    power_save_timer_->WakeUp();
+                }
+                WakeScreen("Key3 button");
+            } else {
+                SleepScreen("Key3 button", false);
+            }
         });
 
 #if CONFIG_USE_DEVICE_AEC
@@ -389,14 +458,30 @@ private:
                     if (self == nullptr) {
                         return;
                     }
-                    const bool was_sleeping = self->screen_sleeping_.exchange(false);
-                    Application::GetInstance().Schedule([self]() {
+                    self->touch_pressed_.store(true);
+                    const bool sleeping =
+                        self->screen_sleeping_.load(std::memory_order_acquire);
+                    const bool manual_sleep =
+                        sleeping && !self->sleep_from_power_save_.load(std::memory_order_acquire);
+                    if (manual_sleep) {
+                        /* 物理按键手动息屏：触摸不能亮屏，吞掉本次触摸，避免误触隐藏界面。 */
+                        lv_indev_t* indev = static_cast<lv_indev_t*>(lv_event_get_target(e));
+                        if (indev != nullptr) {
+                            lv_indev_wait_release(indev);
+                            lv_indev_reset(indev, nullptr);
+                        }
+                        return;
+                    }
+                    Application::GetInstance().Schedule([self, sleeping]() {
                         if (self->power_save_timer_ != nullptr) {
                             self->power_save_timer_->WakeUp();
                         }
+                        if (sleeping) {
+                            self->WakeScreen("touch");
+                        }
                     });
-                    if (was_sleeping) {
-                        // 息屏后首次触摸仅用于亮屏，吞掉本次点击防止误触隐藏控件。
+                    if (sleeping) {
+                        // 自动息屏后首次触摸仅用于亮屏，吞掉本次点击防止误触隐藏控件。
                         lv_indev_t* indev = static_cast<lv_indev_t*>(lv_event_get_target(e));
                         if (indev != nullptr) {
                             lv_indev_wait_release(indev);
@@ -405,8 +490,79 @@ private:
                     }
                 },
                 LV_EVENT_PRESSED, this);
+            /* 触摸操作期间不切换屏幕方向，避免点击/滑动过程中界面转动造成误触。 */
+            auto clear_touch_pressed = [](lv_event_t* e) {
+                auto* self =
+                    static_cast<WaveshareEsp32s3TouchAMOLED2inch16*>(lv_event_get_user_data(e));
+                if (self != nullptr) {
+                    self->touch_pressed_.store(false);
+                }
+            };
+            lv_indev_add_event_cb(touch_indev, clear_touch_pressed, LV_EVENT_RELEASED, this);
+            lv_indev_add_event_cb(touch_indev, clear_touch_pressed, LV_EVENT_PRESS_LOST, this);
         }
         ESP_LOGI(TAG, "Touch panel initialized successfully");
+    }
+
+    void InitializeGravityOrientation() {
+        if (!gravity_sensor_.Initialize(i2c_bus_)) {
+            ESP_LOGW(TAG, "QMI8658 not found; gravity auto-rotation disabled");
+            return;
+        }
+        ESP_LOGI(TAG, "QMI8658 ready at 0x%02x; gravity auto-rotation enabled",
+                 gravity_sensor_.address());
+        if (xTaskCreate(
+                [](void* arg) {
+                    static_cast<WaveshareEsp32s3TouchAMOLED2inch16*>(arg)->GravityOrientationTask();
+                    vTaskDelete(nullptr);
+                },
+                "imu_orient", 3072, this, 2, nullptr) != pdPASS) {
+            ESP_LOGW(TAG, "Failed to create gravity orientation task");
+        }
+    }
+
+    void GravityOrientationTask() {
+        GravityOrientationTracker tracker;
+        GravityFlatTracker flat_tracker;
+        bool awaiting_upright_after_flat = false;
+        bool sample_logged = false;
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            const int64_t now_ms = esp_timer_get_time() / 1000;
+            float ax = 0.0f, ay = 0.0f, az = 0.0f;
+            if (!gravity_sensor_.ReadAccel(ax, ay, az)) {
+                /* 读取失败按无效方向处理，只清掉待切换候选，保持当前屏幕方向。 */
+                tracker.Update(0.0f, 0.0f, 0.0f, now_ms, true);
+                continue;
+            }
+            if (!sample_logged) {
+                sample_logged = true;
+                ESP_LOGI(TAG, "IMU accel sample: ax=%.2f ay=%.2f az=%.2f g", ax, ay, az);
+            }
+            if (tracker.Update(ax, ay, az, now_ms, touch_pressed_.load())) {
+                ESP_LOGI(TAG, "Gravity orientation -> %d deg", tracker.quadrant() * 90);
+                if (display_ != nullptr) {
+                    display_->SetUIRotationQuadrant(tracker.quadrant());
+                }
+                /* 通知应用层：计时器页可见时按方向自动设置并开始 5/10/20/40 分钟倒计时 */
+                AppUi::OnGravityOrientationChanged(tracker.quadrant());
+            }
+            /* 平放手势：正面朝上暂停倒计时，正面朝下取消倒计时。 */
+            const int flat = flat_tracker.Update(ax, ay, az, now_ms);
+            if (flat != GravityFlatTracker::kNone) {
+                awaiting_upright_after_flat = true;
+                ESP_LOGI(TAG, "Gravity flat -> %s", flat == GravityFlatTracker::kFaceUp ? "face-up"
+                                                                                        : "face-down");
+                AppUi::OnGravityFlatGesture(flat == GravityFlatTracker::kFaceUp);
+            }
+            /* 平放后重新直立：上报当前直立方向，供应用层继续已暂停的倒计时
+             * 或按该方向重新设置并开始倒计时。 */
+            if (awaiting_upright_after_flat && !flat_tracker.flat() && tracker.upright()) {
+                awaiting_upright_after_flat = false;
+                ESP_LOGI(TAG, "Gravity upright after flat -> %d deg", tracker.quadrant() * 90);
+                AppUi::OnGravityUpright(tracker.quadrant());
+            }
+        }
     }
 
     // 初始化工具
@@ -426,7 +582,8 @@ private:
     }
 
 public:
-    WaveshareEsp32s3TouchAMOLED2inch16() : boot_button_(BOOT_BUTTON_GPIO) {
+    WaveshareEsp32s3TouchAMOLED2inch16()
+        : boot_button_(BOOT_BUTTON_GPIO), key3_button_(KEY3_BUTTON_GPIO) {
         InitializeCodecI2c();
 #if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75
         InitializeTca9554();
@@ -436,6 +593,7 @@ public:
         InitializeSpi();
         InitializeDisplay();
         InitializeTouch();
+        InitializeGravityOrientation();
         UiManager::GetInstance().SetActivityCallback([this]() {
             Application::GetInstance().Schedule([this]() {
                 if (power_save_timer_ != nullptr) {
@@ -445,8 +603,17 @@ public:
         });
         Application::GetInstance().RegisterStateChangeCallback(
             [this](DeviceState /*old_state*/, DeviceState new_state) {
-                if (new_state != kDeviceStateIdle && power_save_timer_ != nullptr) {
-                    power_save_timer_->WakeUp();
+                if (new_state != kDeviceStateIdle) {
+                    Application::GetInstance().Schedule([this]() {
+                        if (power_save_timer_ != nullptr) {
+                            power_save_timer_->WakeUp();
+                        }
+                        /* 仅自动息屏允许被语音交互亮屏；物理按键手动息屏需再按物理按键开启。 */
+                        if (screen_sleeping_.load(std::memory_order_acquire) &&
+                            sleep_from_power_save_.load(std::memory_order_acquire)) {
+                            WakeScreen("voice activity");
+                        }
+                    });
                 }
             });
         AppUi::SetReconfigureWifiCallback([this]() { EnterWifiConfigMode(); });

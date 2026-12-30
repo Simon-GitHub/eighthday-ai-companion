@@ -252,6 +252,12 @@ void Application::Initialize() {
     callbacks.on_playback_progress = [this](uint32_t playback_id, uint32_t media_position_ms) {
         notify_player_.OnPlaybackProgress(playback_id, media_position_ms);
     };
+    callbacks.on_alarm_beep_started = [this]() {
+        Schedule([this]() { OnAlarmBeepStarted(); });
+    };
+    callbacks.on_alarm_beep_stopped = [this]() {
+        Schedule([this]() { OnAlarmBeepStopped(); });
+    };
     audio_service_.SetCallbacks(callbacks);
 
     // Load local fonts, images and speech models before starting the network. A pending
@@ -748,7 +754,8 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
-        if (GetDeviceState() == kDeviceStateSpeaking) {
+        /* 倒计时“滴滴滴”响铃期间暂停 AI 语音回复，丢弃下发 TTS 包避免与提示音叠音。 */
+        if (GetDeviceState() == kDeviceStateSpeaking && !audio_service_.IsAlarmBeeping()) {
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
     });
@@ -1067,8 +1074,16 @@ bool Application::PromptVoice(const std::string& text, bool listen_after_reply) 
         return false;
     }
     const std::string escaped = EscapeJsonString(trimmed);
-    Schedule([this, escaped, listen_after_reply]() {
+    Schedule([this, trimmed, escaped, listen_after_reply]() {
         if (protocol_ == nullptr) {
+            return;
+        }
+        if (audio_service_.IsAlarmBeeping()) {
+            /* 倒计时“滴滴滴”响铃期间暂停 AI 回复/主动提醒，铃停后再补发（只保留最新一条） */
+            pending_prompt_ = trimmed;
+            pending_prompt_listen_ = listen_after_reply;
+            has_pending_prompt_ = true;
+            ESP_LOGI(TAG, "Defer voice prompt while alarm beeping");
             return;
         }
         const DeviceState state = GetDeviceState();
@@ -1145,6 +1160,41 @@ bool Application::PromptVoice(const std::string& text, bool listen_after_reply) 
         });
     });
     return true;
+}
+
+void Application::OnAlarmBeepStarted() {
+    /* 倒计时“滴滴滴”响铃开始：暂停 AI 回复。若正在播报则立即中止并清空已解码音频，
+     * 避免语音与提示音叠在一起；响铃期间的 PromptVoice 会挂起，铃停后再补发。 */
+    const DeviceState state = GetDeviceState();
+    ESP_LOGI(TAG, "Alarm beep started, pause assistant voice (state=%d)",
+             static_cast<int>(state));
+    if (state == kDeviceStateSpeaking) {
+        AbortSpeaking(kAbortReasonNone);
+        while (audio_service_.PopPacketFromSendQueue()) {
+        }
+        audio_service_.ResetDecoder();
+        // 先切回 Idle，避免旧播报迟到的 tts:stop 把状态误切进 Listening。
+        SetDeviceState(kDeviceStateIdle);
+    }
+}
+
+void Application::OnAlarmBeepStopped() {
+    if (!has_pending_prompt_) {
+        return;
+    }
+    const std::string text = pending_prompt_;
+    const bool listen = pending_prompt_listen_;
+    pending_prompt_.clear();
+    pending_prompt_listen_ = false;
+    has_pending_prompt_ = false;
+    /* 铃响期间挂起的提醒只在待命状态补发；若用户正在语音交互则丢弃过期的提醒。 */
+    if (GetDeviceState() != kDeviceStateIdle) {
+        ESP_LOGI(TAG, "Alarm beep stopped, drop deferred voice prompt (state=%d)",
+                 static_cast<int>(GetDeviceState()));
+        return;
+    }
+    ESP_LOGI(TAG, "Alarm beep stopped, resume deferred voice prompt");
+    PromptVoice(text, listen);
 }
 
 void Application::EndVoiceSession() {

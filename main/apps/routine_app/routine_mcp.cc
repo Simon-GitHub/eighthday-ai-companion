@@ -125,7 +125,8 @@ void RegisterRoutineTools(Registry& registry) {
         "update（修改已有提醒）、remove（取消删除提醒，用 name）、list（查询全部日常提醒与进度）、"
         "status（查询正在触发的提醒）、respond（回应提醒：note 填 ack/snooze/done/skip）、"
         "water（设置喝水间隔 interval_min 或 note=drank 记录「喝好了」）、"
-        "school（查询或推进上学准备步骤：note 可选 done/skip/snooze 推进当前步骤）。",
+        "school（查询或推进上学准备步骤：note 可选 done/skip/snooze 推进当前步骤，on/off "
+        "开启或关闭上学准备提醒）。",
         {StringParam("action", true, 16), StringParam("name", false, 36, ""),
          StringParam("time", false, 16, ""), StringParam("repeat", false, 24, ""),
          IntParam("advance_min", 0, 30, false, 0), IntParam("interval_min", 0, 240, false, 0),
@@ -260,6 +261,14 @@ void RegisterRoutineTools(Registry& registry) {
 
             if (action == "school" || action == "上学准备") {
                 const std::string n = args.Str("note");
+                if (n == "on" || n == "enable" || n == "开启" || n == "打开") {
+                    R().SetSchoolEnabled(true);
+                    return Result::Ok("已开启上学准备流程，到点会按步骤温柔提醒。");
+                }
+                if (n == "off" || n == "disable" || n == "关闭" || n == "暂停") {
+                    R().SetSchoolEnabled(false);
+                    return Result::Ok("已关闭上学准备流程，之后不会再提醒上学准备步骤。");
+                }
                 const int active_idx = R().ActiveSchoolStepIndex();
                 if (!n.empty() && active_idx >= 0) {
                     const auto before = R().GetSchoolPlan();
@@ -289,8 +298,8 @@ void RegisterRoutineTools(Registry& registry) {
                     }
                 }
                 const auto sp = R().GetSchoolPlan();
-                std::string text = "上学准备流程（" +
-                                   routine::RoutineApp::RepeatText(sp.weekday_mask) +
+                std::string text = "上学准备流程" + std::string(sp.enabled ? "" : "（已关闭）") +
+                                   "（" + routine::RoutineApp::RepeatText(sp.weekday_mask) +
                                    (sp.auto_pause_weekend ? "，周末自动暂停" : "") + "，已完成 " +
                                    std::to_string(R().SchoolDoneCount()) + "/" +
                                    std::to_string(sp.steps.size()) + " 步）：";
@@ -304,7 +313,8 @@ void RegisterRoutineTools(Registry& registry) {
                     text += "\n" + std::to_string(i + 1) + ". " + FormatTime(st.hour, st.minute) +
                             " " + st.name + " [" + s_txt + "]";
                 }
-                if (active_idx >= 0 && active_idx < static_cast<int>(sp.steps.size())) {
+                if (sp.enabled && active_idx >= 0 &&
+                    active_idx < static_cast<int>(sp.steps.size())) {
                     text += "\n当前进行到第 " + std::to_string(active_idx + 1) + " 步「" +
                             sp.steps[active_idx].name +
                             "」。请用温柔简短的话告诉孩子当前步骤，做好了可以说「完成了」「稍后提醒"
@@ -329,8 +339,10 @@ void RegisterRoutineTools(Registry& registry) {
                                (items[i].enabled ? "）" : "，已关闭）");
                     }
                 }
-                out += "\n上学准备今日已完成 " + std::to_string(R().SchoolDoneCount()) + "/" +
-                       std::to_string(R().GetSchoolPlan().steps.size()) + " 步；";
+                const auto sp_list = R().GetSchoolPlan();
+                out += "\n上学准备" + std::string(sp_list.enabled ? "" : "（已关闭）") +
+                       "今日已完成 " + std::to_string(R().SchoolDoneCount()) + "/" +
+                       std::to_string(sp_list.steps.size()) + " 步；";
                 out += "喝水提醒" + std::string(w.enabled ? "已开启" : "已关闭") + "（每 " +
                        std::to_string(w.interval_min) + " 分钟，今日确认 " +
                        std::to_string(w.confirm_times.size()) + " 次）；";

@@ -87,6 +87,9 @@ struct AudioServiceCallbacks {
     // Fired when the decode/playback queues and their in-flight work are drained.
     std::function<void(void)> on_playback_drained;
     std::function<void(uint32_t playback_id, uint32_t media_position_ms)> on_playback_progress;
+    // 循环闹钟“滴滴滴”开始/结束（由调用任务或提示音任务触发，回调里只投递事件/标志）。
+    std::function<void(void)> on_alarm_beep_started;
+    std::function<void(void)> on_alarm_beep_stopped;
 };
 
 enum AudioTaskType {
@@ -126,6 +129,8 @@ public:
     bool IsVoiceDetected() const { return voice_detected_; }
     bool IsIdle();
     bool IsPlaybackIdle();
+    /* 循环闹钟“滴滴滴”是否正在响：StartAlarmBeep 之后、StopAlarmBeep 生效之前为 true。 */
+    bool IsAlarmBeeping() const { return alarm_beep_running_.load() && !alarm_beep_stop_.load(); }
     bool IsWakeWordRunning() const {
         return xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING;
     }
@@ -153,6 +158,13 @@ public:
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     void PlaySound(const std::string_view& sound);
+    /* 本地合成闹钟“滴滴滴”提示音（默认三声），不依赖网络与音效资源；
+     * 在独立任务中播放并立即返回，可与其他提示音/TTS 共用输出锁。 */
+    void PlayBeep(int beeps = 3);
+    /* 循环播放闹钟“滴滴滴”（三声一组、组间短暂停顿），一直响到 StopAlarmBeep()；
+     * 重复调用不会叠加多个任务。 */
+    void StartAlarmBeep();
+    void StopAlarmBeep();
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
     void SetModelsList(srmodel_list_t* models_list);
@@ -224,6 +236,9 @@ private:
 #endif
     std::atomic<bool> service_stopped_{true};
     std::atomic<bool> audio_input_need_warmup_{false};
+    /** 循环闹钟提示音：stop 置位后任务在下一个 20ms 分块退出，running 防止重复起任务 */
+    std::atomic<bool> alarm_beep_stop_{false};
+    std::atomic<bool> alarm_beep_running_{false};
 
     esp_timer_handle_t audio_power_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_input_time_;
@@ -233,6 +248,7 @@ private:
     void AudioOutputTask();
     void OpusCodecTask();
     void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
+    void EmitBeeps(int beeps, bool loop);
     bool InitializeAudioEngine();
     void SetDecodeSampleRate(int sample_rate, int frame_duration);
     void CheckAndUpdateAudioPowerState();

@@ -18,10 +18,12 @@ namespace {
 
 constexpr const char* kTag = "UiTheme";
 constexpr const char* kNvsNamespace = "ui_cfg";
-constexpr const char* kNvsThemeKey = "theme_idx";
+/* 键名升级到 theme_idx2：旧键 theme_idx 里可能残留旧默认浅绿主题 0，
+ * 换新键后新固件首次启动按新默认「暗黑活力橙」显示，之后用户的切换照常持久化。 */
+constexpr const char* kNvsThemeKey = "theme_idx2";
 
 constexpr Palette kPalettes[kThemeCount] = {
-    /* 0: 鼠尾草浅绿（默认） */
+    /* 0: 鼠尾草浅绿 */
     {
         "鼠尾草浅绿", "清新护眼 · 北欧极简", false, /* is_dark */
         0xB2D0C0,                                   /* bg_top */
@@ -121,7 +123,7 @@ constexpr Palette kPalettes[kThemeCount] = {
         0xF3F4F6,                                   /* bg_card_inset */
         0xEEF2F6,                                   /* bg_card_cool */
     },
-    /* 5: 暗黑活力橙 */
+    /* 5: 暗黑活力橙（默认） */
     {
         "暗黑活力橙", "深邃暗黑 · 活力橙光", true, /* is_dark */
         0x000000,                                  /* bg_top */
@@ -143,7 +145,7 @@ constexpr Palette kPalettes[kThemeCount] = {
     },
 };
 
-std::atomic<int> g_current_index{0};
+std::atomic<int> g_current_index{kDefaultThemeIndex};
 bool g_initialized = false;
 #ifdef ESP_PLATFORM
 std::mutex g_nvs_mutex;
@@ -220,7 +222,7 @@ void RebuildBackgroundTile() {
 
 int NormalizeIndex(int index) {
     if (index < 0 || index >= kThemeCount) {
-        return 0;
+        return kDefaultThemeIndex;
     }
     return index;
 }
@@ -279,20 +281,21 @@ void Initialize() {
         if (err == ESP_OK && saved >= 0 && saved < kThemeCount) {
             g_current_index.store(static_cast<int>(saved), std::memory_order_release);
         } else {
-            g_current_index.store(0, std::memory_order_release);
-            ESP_LOGI(kTag, "NVS(%s/%s) missing or out of range (err=%s, val=%ld), fallback to 0",
-                     kNvsNamespace, kNvsThemeKey, esp_err_to_name(err), static_cast<long>(saved));
+            g_current_index.store(kDefaultThemeIndex, std::memory_order_release);
+            ESP_LOGI(kTag, "NVS(%s/%s) missing or out of range (err=%s, val=%ld), fallback to %d",
+                     kNvsNamespace, kNvsThemeKey, esp_err_to_name(err), static_cast<long>(saved),
+                     kDefaultThemeIndex);
         }
     } else {
-        g_current_index.store(0, std::memory_order_release);
-        ESP_LOGI(kTag, "NVS(%s) not ready (%s), fallback to default theme 0", kNvsNamespace,
-                 esp_err_to_name(err));
+        g_current_index.store(kDefaultThemeIndex, std::memory_order_release);
+        ESP_LOGI(kTag, "NVS(%s) not ready (%s), fallback to default theme %d", kNvsNamespace,
+                 esp_err_to_name(err), kDefaultThemeIndex);
     }
 #else
     if (const char* env = std::getenv("XZS_THEME"); env != nullptr && env[0] != '\0') {
         g_current_index.store(NormalizeIndex(std::atoi(env)), std::memory_order_release);
     } else {
-        g_current_index.store(0, std::memory_order_release);
+        g_current_index.store(kDefaultThemeIndex, std::memory_order_release);
     }
 #endif
     RebuildBackgroundTile();

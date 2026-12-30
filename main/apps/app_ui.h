@@ -29,6 +29,20 @@ void SetReconfigureWifiCallback(ReconfigureWifiCallback callback);
 // 线程安全地请求按当前 ui_theme 重建全部页面（可供 MCP 语音工具跨线程调用）。
 void RequestThemeRefresh();
 
+// 通知应用层重力方向变化（quadrant: 0..3，分别对应界面 0/90/180/270 度）。
+// 可由板级 IMU 任务跨线程调用；计时器页可见时，旋转到对应方向会自动设置并开始倒计时。
+void OnGravityOrientationChanged(int quadrant);
+
+// 通知应用层屏幕平放手势（face_up=true 正面朝上，false 正面朝下，均已稳定一段时间）。
+// 可由板级 IMU 任务跨线程调用；计时器页可见时：正面朝上暂停运行中的倒计时，
+// 正面朝下取消计时（停止倒计时或结束到点提醒）。
+void OnGravityFlatGesture(bool face_up);
+
+// 通知应用层设备已从平放重新直立（quadrant: 当前直立方向 0..3）。
+// 可由板级 IMU 任务跨线程调用；计时器页可见时：若倒计时处于暂停则继续计时，
+// 否则按当前直立方向自动设置并开始倒计时。
+void OnGravityUpright(int quadrant);
+
 }  // namespace AppUi
 
 #endif  // APP_UI_H

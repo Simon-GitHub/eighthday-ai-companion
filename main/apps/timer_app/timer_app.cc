@@ -63,8 +63,8 @@ TimerApp::TimerApp() {
     // 默认提示：屏幕弹提醒 + 本地提示音 + 主动唤起小智语音播报。
     finish_handler_ = []() {
         Application::GetInstance().Schedule([]() {
-            Application::GetInstance().Alert("时间到", "倒计时已结束", "neutral",
-                                             Lang::Sounds::OGG_VIBRATION);
+            Application::GetInstance().Alert("时间到", "倒计时已结束", "neutral");
+            Application::GetInstance().GetAudioService().PlayBeep(3);
         });
     };
     warning_handler_ = [](const std::string& text, int) {
@@ -79,8 +79,10 @@ TimerApp::TimerApp() {
     reminder_handler_ = [](const std::string& text, int count) {
         Application& app = Application::GetInstance();
         app.Schedule([text, count, &app]() {
-            app.Alert("时间到", text.c_str(), "neutral", Lang::Sounds::OGG_VIBRATION);
-            app.PromptVoice(count <= 1 ? "计时器到了" : "计时器超时了", true);
+            app.Alert("时间到", text.c_str(), "neutral");
+            /* 到点后闹钟“滴滴滴”循环响，取消提醒时由 CancelReminderLocked 停止 */
+            app.GetAudioService().StartAlarmBeep();
+            app.PromptVoice(count <= 1 ? "计时器到了" : "计时器超时了", false);
         });
     };
 #else
@@ -149,6 +151,11 @@ void TimerApp::CancelReminderLocked() {
     if (repeat_timer_ != nullptr) {
         esp_timer_stop(repeat_timer_);
     }
+#ifdef ESP_PLATFORM
+    /* 提醒结束（关闭计时器/停止提醒/延长/重新开始/语音确认）立即停掉循环“滴滴”声。
+     * StopAlarmBeep 只置原子标志，可在持锁或定时器任务中安全调用。 */
+    Application::GetInstance().GetAudioService().StopAlarmBeep();
+#endif
     reminding_ = false;
     reminder_count_ = 0;
     finish_time_us_ = 0;
@@ -359,11 +366,10 @@ std::string TimerApp::FormatSpokenDuration(int seconds) {
 std::string TimerApp::ReminderTextLocked(int count) const {
     const std::string task = task_name_.empty() ? "倒计时" : task_name_;
     if (count <= 1) {
-        return "计时器「" + task + "」已经结束了！请问需要关闭计时器，还是延长时间？";
+        return "计时器「" + task + "」已经结束了！";
     }
     const int overdue_min = std::max(1, count - 1);
-    return "计时器「" + task + "」已经超时 " + std::to_string(overdue_min) +
-           " 分钟了，请问要关闭计时器还是延长时间？";
+    return "计时器「" + task + "」已经超时 " + std::to_string(overdue_min) + " 分钟了！";
 }
 
 std::string TimerApp::ReminderText(int count) const {

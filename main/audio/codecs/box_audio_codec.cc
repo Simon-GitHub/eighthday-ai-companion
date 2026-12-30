@@ -186,8 +186,17 @@ void BoxAudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_
 }
 
 void BoxAudioCodec::SetOutputVolume(int volume) {
-    ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, volume));
+    /* 临时音量覆盖生效时，硬件音量保持临时值；系统音量仍记录在 output_volume_ 中。 */
+    ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(
+        output_dev_, temporary_output_volume_ >= 0 ? temporary_output_volume_ : volume));
     AudioCodec::SetOutputVolume(volume);
+}
+
+void BoxAudioCodec::SetTemporaryOutputVolume(int volume) {
+    AudioCodec::SetTemporaryOutputVolume(volume);
+    if (output_dev_ != nullptr) {
+        ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, effective_output_volume()));
+    }
 }
 
 void BoxAudioCodec::EnableInput(bool enable) {
@@ -237,7 +246,7 @@ void BoxAudioCodec::EnableOutput(bool enable) {
             .mclk_multiple = 0,
         };
         ESP_ERROR_CHECK(esp_codec_dev_open(output_dev_, &fs));
-        ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, output_volume_));
+        ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, effective_output_volume()));
     } else {
         ESP_ERROR_CHECK(esp_codec_dev_close(output_dev_));
     }

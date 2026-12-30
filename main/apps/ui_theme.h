@@ -2,7 +2,7 @@
  *
  * 面向微雪 ESP32-S3（480×480 圆角 AMOLED，CO5300 QSPI）与 LVGL 9 性能约束：
  *   - 结构体数组集中管理 6 套主题色板：
- *     0 鼠尾草浅绿 / 1 晨曦蜜桃杏 / 2 奶油暖阳黄 / 3 柔雾晴空蓝 / 4 极简高级灰 / 5 暗黑活力橙；
+ *     0 鼠尾草浅绿 / 1 晨曦蜜桃杏 / 2 奶油暖阳黄 / 3 柔雾晴空蓝 / 4 极简高级灰 / 5 暗黑活力橙（默认）；
  *   - 零模糊阴影（shadow_width 统一为 0）、零毛玻璃滤镜；
  *   - 屏幕背景采用 8×8 Bayer 有序抖动 8×480 RGB565 静态平铺图，彻底消除 16 位色带；
  *   - 票据卡片采用纯色圆角 + 1px 细描边 + 细密虚线 + 随渐变 Y 坐标自动插值的半圆缺口遮罩。
@@ -17,15 +17,17 @@
 namespace ui_theme {
 
 enum class ThemeId : int {
-    kSageGreen = 0,    /* 主题 0（默认）：鼠尾草浅绿 */
+    kSageGreen = 0,    /* 主题 0：鼠尾草浅绿 */
     kPeachApricot = 1, /* 主题 1：晨曦蜜桃杏 */
     kCreamYellow = 2,  /* 主题 2：奶油暖阳黄 */
     kMistBlue = 3,     /* 主题 3：柔雾晴空蓝 */
     kMinimalGray = 4,  /* 主题 4：极简高级灰 */
-    kDarkOrange = 5,   /* 主题 5：暗黑活力橙 */
+    kDarkOrange = 5,   /* 主题 5（默认）：暗黑活力橙 */
 };
 
 constexpr int kThemeCount = 6;
+/* 默认主题：暗黑活力橙（无 NVS 记录或记录非法时回退到该主题） */
+constexpr int kDefaultThemeIndex = static_cast<int>(ThemeId::kDarkOrange);
 
 struct Palette {
     const char* name;

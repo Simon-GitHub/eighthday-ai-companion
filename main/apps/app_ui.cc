@@ -167,37 +167,86 @@ const lv_font_t* g_font_lg = nullptr;
 const lv_font_t* g_font_sm = nullptr;
 AppUi::FontResolver g_font_resolver = nullptr;
 
-#ifdef ESP_PLATFORM
-lv_font_t* g_ui_body_font = nullptr;
-std::shared_ptr<LvglFont> g_ui_title_font;
+/* UI 正文统一使用「标准」16px 档（设置页不提供字号切换）。
+ * 保留档位表供后期对局部控件单独调整字号；真机从 assets 加载全量中文字库，
+ * 模拟器通过 SetFontResolver 按像素加载 Windows 中文字体。 */
+enum class FontSizeLevel { kStandard = 0, kLarge = 1, kExtraLarge = 2, kCount = 3 };
+constexpr int kUiBodyFontPx[static_cast<int>(FontSizeLevel::kCount)] = {16, 20, 30};
+const int g_font_size_level = static_cast<int>(FontSizeLevel::kStandard);
 
-void InitUiFonts() {
+#ifdef ESP_PLATFORM
+constexpr const char* kUiBodyFontFiles[static_cast<int>(FontSizeLevel::kCount)] = {
+    "font_noto_sans_common_16_4.bin",
+    "font_noto_sans_common_20_4.bin",
+    "font_noto_sans_common_30_4.bin",
+};
+lv_font_t* g_ui_body_fonts[static_cast<int>(FontSizeLevel::kCount)] = {nullptr, nullptr, nullptr};
+std::shared_ptr<LvglFont> g_ui_title_font;
+lv_font_t* g_ui_big_tile_font = nullptr;
+lv_font_t* g_ui_status_font = nullptr;
+
+lv_font_t* LoadUiBodyFont(int level) {
+    if (level < 0 || level >= static_cast<int>(FontSizeLevel::kCount)) {
+        return nullptr;
+    }
+    if (g_ui_body_fonts[level] != nullptr) {
+        return g_ui_body_fonts[level];
+    }
     void* asset_ptr = nullptr;
     size_t asset_size = 0;
-    if (Assets::GetInstance().GetAssetData("font_noto_sans_common_16_4.bin", asset_ptr,
-                                           asset_size) &&
-        asset_ptr != nullptr && asset_size > 0) {
-        auto* copy = static_cast<uint8_t*>(
-            heap_caps_aligned_alloc(16, asset_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        if (copy == nullptr) {
-            copy = static_cast<uint8_t*>(heap_caps_aligned_alloc(16, asset_size, MALLOC_CAP_8BIT));
-        }
-        if (copy != nullptr) {
-            std::memcpy(copy, asset_ptr, asset_size);
-            g_ui_body_font = cbin_font_create(copy);
-            if (g_ui_body_font == nullptr) {
-                heap_caps_free(copy);
-                ESP_LOGW(kTag, "16px 全量字库解析失败，回退内置子集字库");
-            }
-        } else {
-            ESP_LOGW(kTag, "字库缓冲分配失败，直接引用 assets 映射");
-            g_ui_body_font = cbin_font_create(static_cast<uint8_t*>(asset_ptr));
+    const char* font_file = kUiBodyFontFiles[level];
+    if (!Assets::GetInstance().GetAssetData(font_file, asset_ptr, asset_size) ||
+        asset_ptr == nullptr || asset_size == 0) {
+        ESP_LOGW(kTag, "assets 中缺少 %s，回退内置子集字库", font_file);
+        return nullptr;
+    }
+    auto* copy = static_cast<uint8_t*>(
+        heap_caps_aligned_alloc(16, asset_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (copy == nullptr) {
+        copy = static_cast<uint8_t*>(heap_caps_aligned_alloc(16, asset_size, MALLOC_CAP_8BIT));
+    }
+    if (copy != nullptr) {
+        std::memcpy(copy, asset_ptr, asset_size);
+        g_ui_body_fonts[level] = cbin_font_create(copy);
+        if (g_ui_body_fonts[level] == nullptr) {
+            heap_caps_free(copy);
+            ESP_LOGW(kTag, "%dpx 全量字库解析失败，回退内置子集字库", kUiBodyFontPx[level]);
         }
     } else {
-        ESP_LOGW(kTag, "assets 中缺少 font_noto_sans_common_16_4.bin，回退内置子集字库");
+        ESP_LOGW(kTag, "字库缓冲分配失败，直接引用 assets 映射");
+        g_ui_body_fonts[level] = cbin_font_create(static_cast<uint8_t*>(asset_ptr));
     }
-    ESP_LOGI(kTag, "ui body font=%p psram_free=%u", static_cast<void*>(g_ui_body_font),
+    ESP_LOGI(kTag, "ui body font level=%d (%dpx)=%p psram_free=%u", level, kUiBodyFontPx[level],
+             static_cast<void*>(g_ui_body_fonts[level]),
              heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    return g_ui_body_fonts[level];
+}
+
+const lv_font_t* BodyFont() {
+    lv_font_t* font = LoadUiBodyFont(g_font_size_level);
+    return font != nullptr ? font : &font_noto_sans_basic_16_4;
+}
+
+void InitUiFonts() {
+    /* 固定标准档，不再读取/持久化用户字号设置 */
+    BodyFont();
+}
+
+/* 顶部状态栏专用 20px 全量字库：直接映射 assets 中的 20px 字体，不额外拷贝到 PSRAM。
+ * 20px 字库 line_height=31，能完整放进 38px 状态栏且上下留白舒适；
+ * 30px 字库 line_height=46 会超出状态栏高度被裁切，因此 20px 是当前栏高下安全上限。 */
+const lv_font_t* StatusBarFont() {
+    if (g_ui_status_font != nullptr) {
+        return g_ui_status_font;
+    }
+    void* asset_ptr = nullptr;
+    size_t asset_size = 0;
+    if (Assets::GetInstance().GetAssetData("font_noto_sans_common_20_4.bin", asset_ptr,
+                                           asset_size) &&
+        asset_ptr != nullptr && asset_size > 0) {
+        g_ui_status_font = cbin_font_create(static_cast<uint8_t*>(asset_ptr));
+    }
+    return g_ui_status_font != nullptr ? g_ui_status_font : BodyFont();
 }
 
 /* 标题字体延迟解析：等待 Assets::Apply() 注入全量 30px 主题字体后再锁定缓存，
@@ -218,8 +267,26 @@ const lv_font_t* TitleFont() {
     if (g_ui_title_font != nullptr && g_ui_title_font->font() != nullptr) {
         return g_ui_title_font->font();
     }
-    /* 若全量 30px 尚未就绪，使用 16px 全量字库或内置 30px 兜底（防止中文标题丢字） */
-    return &BUILTIN_TEXT_FONT;
+    /* 若全量 30px 尚未就绪，使用当前正文字库或内置 30px 兜底（防止中文标题丢字） */
+    lv_font_t* body = LoadUiBodyFont(g_font_size_level);
+    return body != nullptr ? body : &BUILTIN_TEXT_FONT;
+}
+
+/* 一宫格大按钮专用标题字库：直接引用 assets 中映射的全量 30px 字库，
+ * 不额外拷贝 2.6MB 到 PSRAM；避免 TitleFont() 在首页创建时尚未注入主题字库
+ * 而回退到仅 300 字的 BUILTIN_TEXT_FONT 导致「计时器」只显示「时器」等缺字。 */
+const lv_font_t* BigTileTitleFont() {
+    if (g_ui_big_tile_font != nullptr) {
+        return g_ui_big_tile_font;
+    }
+    void* asset_ptr = nullptr;
+    size_t asset_size = 0;
+    if (Assets::GetInstance().GetAssetData("font_noto_sans_common_30_4.bin", asset_ptr,
+                                           asset_size) &&
+        asset_ptr != nullptr && asset_size > 0) {
+        g_ui_big_tile_font = cbin_font_create(static_cast<uint8_t*>(asset_ptr));
+    }
+    return g_ui_big_tile_font != nullptr ? g_ui_big_tile_font : BodyFont();
 }
 #endif
 
@@ -241,7 +308,7 @@ const lv_font_t* TextFont(TextSize size) {
         case TextSize::kSmall:
         case TextSize::kBody:
         default:
-            return g_ui_body_font != nullptr ? g_ui_body_font : &font_noto_sans_basic_16_4;
+            return BodyFont();
     }
 #else
     (void)size;
@@ -254,14 +321,17 @@ int TextScale(TextSize size) {
     (void)size;
     return 256;
 #else
+    /* 模拟器按当前字号档位等比缩放，与真机 16/20/30px 档位保持一致 */
+    const int body_px = kUiBodyFontPx[g_font_size_level];
+    const int body_scale = body_px * 256 / 30;
     switch (size) {
         case TextSize::kTitle:
-            return 222; /* 26px 视觉 */
+            return body_scale * 26 / 17;
         case TextSize::kBody:
-            return 145; /* 17px 视觉 */
+            return body_scale;
         case TextSize::kSmall:
         default:
-            return 128; /* 15px 视觉 */
+            return body_scale * 15 / 17;
     }
 #endif
 }
@@ -345,6 +415,69 @@ lv_obj_t* MakeText(lv_obj_t* parent, const char* text, lv_color_t color, TextSiz
     return MakeScaled(parent, text, TextFont(size), color, TextScale(size), center_pivot);
 }
 
+/* 顶部状态栏局部字号：固定 20px（当前 38px 栏高下既清晰又不裁切/不拥挤的安全上限）。
+ * 真机使用 assets 中映射的 20px 全量字库；模拟器由 FontResolver 按 20px 直接光栅化。 */
+constexpr int kStatusBarFontPx = 20;
+/* 状态栏图标同步放大到与 20px 文字匹配的上限：38px 栏高下 26px 图标上下各留 6px，
+ * 电池图形等比放大到 34×18，主题圆点外径 20px，
+ * 状态圆点与主题圆点白环内的实心圆等大（20 - 2×2 = 16px），视觉上才协调。 */
+constexpr int kStatusWifiIconPx = 26;
+constexpr int kStatusThemeSwatch = 20;
+constexpr int kStatusThemeHit = 34;
+constexpr int kStatusDotPx = 16;
+constexpr int kBatWrapW = 34;
+constexpr int kBatWrapH = 18;
+constexpr int kBatBodyW = 32;
+constexpr int kBatBodyH = 16;
+constexpr int kBatFillMaxW = 26;
+constexpr int kBatFillH = 8;
+/* 状态栏内容整体下沉贴近底部横线：字库行盒底部含下沉留白，居中时墨迹视觉偏上。
+ * 文字、右侧图标、主题圆点分别下移到墨迹底部距底线约 3~4px，状态圆点保持与文字视觉居中对齐。 */
+constexpr int kStatusTextShiftY = 10;
+constexpr int kStatusIconShiftY = 7;
+constexpr int kStatusThemeShiftY = 6;
+constexpr int kStatusDotShiftY = -4;
+lv_obj_t* MakeStatusText(lv_obj_t* parent, const char* text, lv_color_t color) {
+#ifdef ESP_PLATFORM
+    return MakeLabel(parent, text, StatusBarFont(), color);
+#else
+    const lv_font_t* f = (g_font_resolver != nullptr) ? g_font_resolver(kStatusBarFontPx) : Body();
+    return MakeLabel(parent, text, f, color);
+#endif
+}
+
+/* 首页局部中文按目标像素渲染：真机以 30px 全量字库为基准等比缩放（绕指定百分比锚点，
+ * 不额外加载字库），模拟器由 FontResolver 按目标像素直接光栅化。
+ * pivot 百分比用于真机缩放锚点：左中点对齐用 (0, 50)，居中印章用 (50, 50)。 */
+lv_obj_t* MakeHomeTextPx(lv_obj_t* parent, const char* text, lv_color_t color, int px,
+                         int pivot_x_pct, int pivot_y_pct) {
+#ifdef ESP_PLATFORM
+    constexpr int kBasePx = 30;
+    lv_obj_t* l = MakeLabel(parent, text, BigTileTitleFont(), color);
+    const int scale = px * 256 / kBasePx;
+    lv_obj_set_style_transform_scale_x(l, scale, 0);
+    lv_obj_set_style_transform_scale_y(l, scale, 0);
+    lv_obj_set_style_transform_pivot_x(l, LV_PCT(pivot_x_pct), 0);
+    lv_obj_set_style_transform_pivot_y(l, LV_PCT(pivot_y_pct), 0);
+    return l;
+#else
+    (void)pivot_x_pct;
+    (void)pivot_y_pct;
+    const lv_font_t* f = (g_font_resolver != nullptr) ? g_font_resolver(px) : Body();
+    return MakeLabel(parent, text, f, color);
+#endif
+}
+
+/* 首页小智状态标题：24px 局部字号。 */
+constexpr int kHomeAiTitlePx = 24;
+lv_obj_t* MakeHomeAiTitle(lv_obj_t* parent, const char* text, lv_color_t color) {
+    return MakeHomeTextPx(parent, text, color, kHomeAiTitlePx, 0, 50);
+}
+
+/* 首页票据票根局部大字：日期/星期与“在线/离线”纸印章统一 26px。 */
+constexpr int kHomeDatePx = 26;
+constexpr int kHomeStampPx = 26;
+
 const lv_font_t* DigitFont(int px) {
 #ifdef ESP_PLATFORM
     if (px >= 40) {
@@ -360,10 +493,32 @@ const lv_font_t* DigitFont(int px) {
 #endif
 }
 
-lv_obj_t* MakeDigits(lv_obj_t* parent, const char* text, lv_color_t color, int px) {
+lv_obj_t* MakeDigits(lv_obj_t* parent, const char* text, lv_color_t color, int px,
+                     int pivot_x_pct = 0, int pivot_y_pct = 50) {
 #ifdef ESP_PLATFORM
-    return MakeLabel(parent, text, DigitFont(px), color);
+    /* 真机 Montserrat 只编入 14/28/48px 三档：按目标像素取最近的可放大基准并等比缩放，
+     * 让 36px/64px 等局部大数字与模拟器渲染尺寸保持一致；28/48px 原尺寸直接命中不缩放。 */
+    const lv_font_t* base = &lv_font_montserrat_48;
+    int base_px = 48;
+    if (px <= 14) {
+        base = &lv_font_montserrat_14;
+        base_px = 14;
+    } else if (px <= 28) {
+        base = &lv_font_montserrat_28;
+        base_px = 28;
+    }
+    lv_obj_t* l = MakeLabel(parent, text, base, color);
+    if (px != base_px) {
+        const int scale = px * 256 / base_px;
+        lv_obj_set_style_transform_scale_x(l, scale, 0);
+        lv_obj_set_style_transform_scale_y(l, scale, 0);
+        lv_obj_set_style_transform_pivot_x(l, LV_PCT(pivot_x_pct), 0);
+        lv_obj_set_style_transform_pivot_y(l, LV_PCT(pivot_y_pct), 0);
+    }
+    return l;
 #else
+    (void)pivot_x_pct;
+    (void)pivot_y_pct;
     return MakeScaled(parent, text, DigitFont(px), color, px * 256 / 30, true);
 #endif
 }
@@ -384,6 +539,14 @@ lv_obj_t* MakeDot(lv_obj_t* parent, lv_color_t color, int size) {
     return MakeRect(parent, size, size, color, LV_RADIUS_CIRCLE);
 }
 
+/* 16px 中文字库行盒 line_height=25、base_line=9，汉字墨迹在行盒内偏上约 3px；
+ * 按钮/胶囊按行盒居中后墨迹视觉偏上，统一补 2px 下移让文字视觉垂直居中。 */
+constexpr int kTextOpticalShiftY = 2;
+void CenterTextOptically(lv_obj_t* label) {
+    lv_obj_center(label);
+    lv_obj_set_style_translate_y(label, kTextOpticalShiftY, 0);
+}
+
 lv_obj_t* MakePrimaryButton(lv_obj_t* parent, int w, int h, const char* text, lv_event_cb_t cb,
                             void* user, int radius = ui_theme::kRadiusInset) {
     lv_obj_t* b = MakeRect(parent, w, h, ui_theme::AccentForest(), radius);
@@ -392,7 +555,7 @@ lv_obj_t* MakePrimaryButton(lv_obj_t* parent, int w, int h, const char* text, lv
     lv_obj_set_style_border_opa(b, LV_OPA_COVER, 0);
     EnableClick(b, cb, user);
     lv_obj_t* l = MakeText(b, text, ui_theme::TextInverse(), TextSize::kBody, true);
-    lv_obj_center(l);
+    CenterTextOptically(l);
     return b;
 }
 
@@ -401,22 +564,35 @@ lv_obj_t* MakeGhostButton(lv_obj_t* parent, int w, int h, const char* text, lv_e
     lv_obj_t* b = MakeCard(parent, w, h, radius);
     EnableClick(b, cb, user);
     lv_obj_t* l = MakeText(b, text, ui_theme::TextPrimary(), TextSize::kBody, true);
-    lv_obj_center(l);
+    CenterTextOptically(l);
     return b;
 }
 
-/* 返回胶囊：浅明半透薄荷白（无毛玻璃），箭头与文字清晰居中 */
+/* 页头按钮外框 40px：Home 与返回按钮同尺寸同款胶囊，Home 图标 32px（与页头 32px 标题一致）。
+ * 返回箭头字形本身只占字号约一半，需放大到 60px 后墨迹约 26×15px，与 Home 图标（约 20×23px）
+ * 视觉体量一致，并在 40px 按钮内尽可能顶满、不裁切。 */
+constexpr int kHeaderCtlPx = 32;
+constexpr int kBackCtlPx = 60;
+/* Home 图标在 30px 字库中墨迹最远点距中心约 14.2px；放大到 40px 后最远约 18.9px，
+ * 恰好收在 40×40 圆形按钮内圈（半径约 19px）内并紧贴圆环，不超出圆环。 */
+constexpr int kHomeCtlPx = 40;
+constexpr int kHeaderCtlBox = 40;
+lv_obj_t* MakeHeaderCtlIcon(lv_obj_t* parent, const char* sym, lv_color_t color,
+                            int px = kHeaderCtlPx) {
+    return MakeScaled(parent, sym, &font_material_symbols_30_4, color, px * 256 / 30, true);
+}
+
+/* 返回按钮：与右上角 Home 按钮同款同尺寸（40×40 胶囊），只保留左箭头图标、不显示文字 */
 lv_obj_t* MakeBackButton(lv_obj_t* parent, lv_event_cb_t cb) {
-    lv_obj_t* b = MakeRect(parent, 78, 36, ui_theme::HeaderChipBg(), ui_theme::kRadiusPill,
-                           ui_theme::HeaderChipOpa());
+    lv_obj_t* b = MakeRect(parent, kHeaderCtlBox, kHeaderCtlBox, ui_theme::HeaderChipBg(),
+                           ui_theme::kRadiusPill, ui_theme::HeaderChipOpa());
     lv_obj_set_style_border_width(b, ui_theme::kBorderW, 0);
     lv_obj_set_style_border_color(b, ui_theme::HeaderChipBorder(), 0);
     lv_obj_set_style_border_opa(b, LV_OPA_COVER, 0);
     EnableClick(b, cb, nullptr);
-    lv_obj_t* icon = MakeIcon20(b, MATERIAL_SYMBOLS_KEYBOARD_ARROW_LEFT, ui_theme::TextPrimary());
-    lv_obj_align(icon, LV_ALIGN_LEFT_MID, 7, 0);
-    lv_obj_t* label = MakeText(b, "返回", ui_theme::TextPrimary(), TextSize::kSmall, true);
-    lv_obj_align(label, LV_ALIGN_RIGHT_MID, -13, 0);
+    lv_obj_t* icon = MakeHeaderCtlIcon(b, MATERIAL_SYMBOLS_KEYBOARD_ARROW_LEFT,
+                                       ui_theme::TextPrimary(), kBackCtlPx);
+    lv_obj_center(icon);
     return b;
 }
 
@@ -428,7 +604,7 @@ lv_obj_t* MakeStepButton(lv_obj_t* parent, const char* text, lv_event_cb_t cb, v
     lv_obj_set_style_border_opa(b, LV_OPA_COVER, 0);
     EnableClick(b, cb, user);
     lv_obj_t* l = MakeText(b, text, ui_theme::TextPrimary(), TextSize::kBody, true);
-    lv_obj_center(l);
+    CenterTextOptically(l);
     return b;
 }
 
@@ -674,28 +850,38 @@ lv_obj_t* CreateStatusBar(lv_obj_t* parent, bool show_theme_dot = false) {
 
     int clock_x = ui_theme::kCornerSafeX;
     if (show_theme_dot) {
-        /* 28×28 易触控隐形热区 + 居中 16×16 主题强调色圆点（白细边，零阴影） */
-        lv_obj_t* hit = MakeRect(bar, 28, 28, ui_theme::BgCard(), LV_RADIUS_CIRCLE, LV_OPA_TRANSP);
-        lv_obj_align(hit, LV_ALIGN_LEFT_MID, ui_theme::kCornerSafeX - 6, 0);
+        /* 34×34 易触控隐形热区 + 居中 20×20 主题强调色圆点（白细边，零阴影） */
+        lv_obj_t* hit = MakeRect(bar, kStatusThemeHit, kStatusThemeHit, ui_theme::BgCard(),
+                                 LV_RADIUS_CIRCLE, LV_OPA_TRANSP);
+        lv_obj_align(hit, LV_ALIGN_LEFT_MID,
+                     ui_theme::kCornerSafeX - (kStatusThemeHit - kStatusThemeSwatch) / 2,
+                     kStatusThemeShiftY);
         EnableClick(hit, OnCycleTheme, nullptr);
 
-        lv_obj_t* swatch = MakeRect(hit, 16, 16, ui_theme::Accent(), LV_RADIUS_CIRCLE);
+        lv_obj_t* swatch = MakeRect(hit, kStatusThemeSwatch, kStatusThemeSwatch,
+                                    ui_theme::Accent(), LV_RADIUS_CIRCLE);
         lv_obj_set_style_border_width(swatch, 2, 0);
         lv_obj_set_style_border_color(swatch, ui_theme::TextInverse(), 0);
         lv_obj_set_style_border_opa(swatch, LV_OPA_COVER, 0);
         lv_obj_center(swatch);
-        clock_x = ui_theme::kCornerSafeX + 26;
+        clock_x = ui_theme::kCornerSafeX + kStatusThemeSwatch + 10;
     }
 
     const lv_color_t sb_fg = ui_theme::TextStatusBar();
-    lv_obj_t* clock = MakeText(bar, "--:--", sb_fg, TextSize::kSmall, false);
-    lv_obj_align(clock, LV_ALIGN_LEFT_MID, clock_x, 0);
+    /* 左侧状态组（时钟 + 连接状态点 + 状态文字）用 Flex 横排：20px 字号下自动适配文本宽度，
+     * 避免沿用 16px 时的固定偏移导致时钟、圆点与状态文字重叠。 */
+    lv_obj_t* left_grp = MakeRect(bar, LV_SIZE_CONTENT, ui_theme::kStatusBarH, ui_theme::BgTop(),
+                                  0, LV_OPA_TRANSP);
+    lv_obj_set_flex_flow(left_grp, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(left_grp, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(left_grp, 8, 0);
+    lv_obj_align(left_grp, LV_ALIGN_LEFT_MID, clock_x, kStatusTextShiftY);
 
-    lv_obj_t* dot = MakeDot(bar, ui_theme::Accent(), 7);
-    lv_obj_align(dot, LV_ALIGN_LEFT_MID, clock_x + 60, 0);
-
-    lv_obj_t* st = MakeText(bar, "待命", sb_fg, TextSize::kSmall, false);
-    lv_obj_align(st, LV_ALIGN_LEFT_MID, clock_x + 73, 0);
+    lv_obj_t* clock = MakeStatusText(left_grp, "--:--", sb_fg);
+    lv_obj_t* dot = MakeDot(left_grp, ui_theme::Accent(), kStatusDotPx);
+    lv_obj_set_style_translate_y(dot, kStatusDotShiftY, 0);
+    lv_obj_t* st = MakeStatusText(left_grp, "待命", sb_fg);
 
     /* 右侧状态组（Wi-Fi + 电池图标 + 电量百分比）：使用 Flex 横排右对齐到安全区内，
      * 自动适配 20px 实机字体与 100% 四字符宽度，彻底杜绝图标与电量数字重叠。 */
@@ -704,22 +890,24 @@ lv_obj_t* CreateStatusBar(lv_obj_t* parent, bool show_theme_dot = false) {
     lv_obj_set_flex_flow(right_grp, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(right_grp, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(right_grp, 8, 0);
-    lv_obj_align(right_grp, LV_ALIGN_RIGHT_MID, -ui_theme::kCornerSafeX, 0);
+    lv_obj_align(right_grp, LV_ALIGN_RIGHT_MID, -ui_theme::kCornerSafeX, kStatusIconShiftY);
 
-    lv_obj_t* wifi = MakeIcon20(right_grp, MATERIAL_SYMBOLS_WIFI, sb_fg);
+    lv_obj_t* wifi = MakeScaled(right_grp, MATERIAL_SYMBOLS_WIFI, &font_material_symbols_30_4,
+                                sb_fg, kStatusWifiIconPx * 256 / 30, true);
 
-    lv_obj_t* bat_wrap = MakeRect(right_grp, 26, 14, ui_theme::BgCard(), 0, LV_OPA_TRANSP);
-    lv_obj_t* bat = MakeRect(bat_wrap, 24, 12, ui_theme::BgCard(), 3, LV_OPA_TRANSP);
+    lv_obj_t* bat_wrap = MakeRect(right_grp, kBatWrapW, kBatWrapH, ui_theme::BgCard(), 0,
+                                  LV_OPA_TRANSP);
+    lv_obj_t* bat = MakeRect(bat_wrap, kBatBodyW, kBatBodyH, ui_theme::BgCard(), 4, LV_OPA_TRANSP);
     lv_obj_set_style_border_width(bat, 1, 0);
     lv_obj_set_style_border_color(bat, sb_fg, 0);
     lv_obj_set_style_border_opa(bat, LV_OPA_COVER, 0);
     lv_obj_align(bat, LV_ALIGN_LEFT_MID, 0, 0);
-    lv_obj_t* fill = MakeRect(bat, 18, 6, ui_theme::AccentForest(), 1);
-    lv_obj_align(fill, LV_ALIGN_LEFT_MID, 2, 0);
-    lv_obj_t* nub = MakeRect(bat_wrap, 2, 5, sb_fg, 1);
+    lv_obj_t* fill = MakeRect(bat, kBatFillMaxW, kBatFillH, ui_theme::AccentForest(), 2);
+    lv_obj_align(fill, LV_ALIGN_LEFT_MID, 3, 0);
+    lv_obj_t* nub = MakeRect(bat_wrap, 2, 7, sb_fg, 1);
     lv_obj_align(nub, LV_ALIGN_RIGHT_MID, 0, 0);
 
-    lv_obj_t* bat_pct = MakeText(right_grp, "", sb_fg, TextSize::kSmall, false);
+    lv_obj_t* bat_pct = MakeStatusText(right_grp, "", sb_fg);
     lv_obj_set_style_pad_left(bat_pct, 2, 0);
 
     StatusBarSlot slot{clock, dot, st, wifi, fill, bat_pct};
@@ -744,7 +932,7 @@ void RefreshStatusBars(const LiveDeviceInfo& info) {
     if (info.has_battery) {
         std::snprintf(pct_buf, sizeof(pct_buf), "%d%%", info.battery_percent);
     }
-    const int fill_w = std::clamp(info.battery_percent * 18 / 100, 2, 18);
+    const int fill_w = std::clamp(info.battery_percent * kBatFillMaxW / 100, 3, kBatFillMaxW);
     const lv_color_t bat_col =
         info.battery_charging
             ? ui_theme::TileButterFg()
@@ -783,13 +971,53 @@ void RefreshStatusBars(const LiveDeviceInfo& info) {
 }
 
 /* ---------------- 导航回调 ---------------- */
+/* 首页一宫格切页手势进行中时，抑制 CLICKED 导航，避免滑动误入功能页 */
+bool g_home_swipe_active = false;
+void ScrollHomeToPage(int page_idx, bool animate);
 void OnBack(lv_event_t*) { UiManager::GetInstance().Back(); }
-void OnHome(lv_event_t*) { UiManager::GetInstance().ShowPage("home"); }
+void OnHome(lv_event_t*) {
+    /* 右上角小房子：切回 home 页并把一宫格分页复位到第 0 页（小智首页），
+     * 避免从某个功能按钮页进入子页后点小房子仍停留在大按钮页。 */
+    UiManager::GetInstance().ShowPage("home", true);
+    ScrollHomeToPage(0, false);
+}
 void OnNavTo(lv_event_t* e) {
+    if (g_home_swipe_active) {
+        g_home_swipe_active = false;
+        return;
+    }
     const char* page = static_cast<const char*>(lv_event_get_user_data(e));
     if (page != nullptr) {
         UiManager::GetInstance().ShowPage(page);
     }
+}
+
+/* 标题栏局部字号：在原 30px 标题字库基础上 +2px（即 32px，只作用于页头标题栏）。
+ * 真机直接映射 assets 中全量 30px 字库再等比放大，避免回退子集字库缺字；
+ * 模拟器由 FontResolver 直接按 32px 光栅化，与真机视觉字号一致。
+ * 标题垂直位置：真机行盒 46px（墨迹中心约在 y=66）；模拟器 32px 字体墨迹贴行盒顶，
+ * 需下移 4px 使视觉中心与返回/Home 按钮及真机一致。 */
+constexpr int kHeaderTitleExtraPx = 2;
+#ifdef ESP_PLATFORM
+constexpr int kHeaderTitleY = 48;
+#else
+constexpr int kHeaderTitleY = 52;
+#endif
+lv_obj_t* MakeHeaderTitle(lv_obj_t* parent, const char* text, lv_color_t col) {
+#ifdef ESP_PLATFORM
+    constexpr int kDeviceTitleBasePx = 30;
+    lv_obj_t* l = MakeLabel(parent, text, BigTileTitleFont(), col);
+    const int scale = (kDeviceTitleBasePx + kHeaderTitleExtraPx) * 256 / kDeviceTitleBasePx;
+    lv_obj_set_style_transform_scale_x(l, scale, 0);
+    lv_obj_set_style_transform_scale_y(l, scale, 0);
+    lv_obj_set_style_transform_pivot_x(l, LV_PCT(50), 0);
+    lv_obj_set_style_transform_pivot_y(l, LV_PCT(50), 0);
+    return l;
+#else
+    const int px = 30 + kHeaderTitleExtraPx;
+    const lv_font_t* f = (g_font_resolver != nullptr) ? g_font_resolver(px) : Body();
+    return MakeLabel(parent, text, f, col);
+#endif
 }
 
 /* ---------------- 统一页头（y=44..84，深林炭灰标题 + 浅明胶囊控件） ---------------- */
@@ -798,22 +1026,30 @@ void CreateHeader(lv_obj_t* parent, const char* title, lv_event_cb_t right_cb = 
     lv_obj_t* back = MakeBackButton(parent, OnBack);
     lv_obj_set_pos(back, ui_theme::kPagePadX, 46);
 
-    lv_obj_t* t = MakeText(parent, title, ui_theme::TextStatusBar(), TextSize::kTitle, true);
-    lv_obj_set_width(t, 240);
-    lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
-    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 48);
+    if (title != nullptr) {
+        lv_obj_t* t = MakeHeaderTitle(parent, title, ui_theme::TextStatusBar());
+        lv_obj_set_width(t, 240);
+        lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
+        lv_obj_align(t, LV_ALIGN_TOP_MID, 0, kHeaderTitleY);
+    }
 
     if (right_cb != nullptr && right_icon != nullptr) {
-        lv_obj_t* rb = MakeRect(parent, 36, 36, ui_theme::HeaderChipBg(), ui_theme::kRadiusPill,
-                                ui_theme::HeaderChipOpa());
+        lv_obj_t* rb = MakeRect(parent, kHeaderCtlBox, kHeaderCtlBox, ui_theme::HeaderChipBg(),
+                                ui_theme::kRadiusPill, ui_theme::HeaderChipOpa());
         lv_obj_set_style_border_width(rb, ui_theme::kBorderW, 0);
         lv_obj_set_style_border_color(rb, ui_theme::HeaderChipBorder(), 0);
         lv_obj_set_style_border_opa(rb, LV_OPA_COVER, 0);
         EnableClick(rb, right_cb, nullptr);
-        lv_obj_t* ic = MakeIcon20(rb, right_icon, ui_theme::TextPrimary());
+        const bool is_home_icon = std::strcmp(right_icon, MATERIAL_SYMBOLS_HOME) == 0;
+        const int icon_px = is_home_icon ? kHomeCtlPx : kHeaderCtlPx;
+        lv_obj_t* ic = MakeHeaderCtlIcon(rb, right_icon, ui_theme::TextPrimary(), icon_px);
         lv_obj_center(ic);
-        lv_obj_set_pos(rb, ui_theme::kScreenW - ui_theme::kPagePadX - 36, 46);
+        if (is_home_icon) {
+            /* Home 图标在圆形按钮内视觉略偏下，上移 1px 视觉居中。 */
+            lv_obj_set_style_translate_y(ic, -1, 0);
+        }
+        lv_obj_set_pos(rb, ui_theme::kScreenW - ui_theme::kPagePadX - kHeaderCtlBox, 46);
     }
 }
 
@@ -996,37 +1232,44 @@ lv_obj_t* g_home_weather_city = nullptr;
 lv_obj_t* g_home_weather_temp = nullptr;
 lv_obj_t* g_home_weather_desc = nullptr;
 lv_obj_t* g_home_weather_icon = nullptr;
+/* 首页天气内嵌卡图标尺寸：创建占位与 WeatherRender 刷新共用，避免两处不一致。 */
+constexpr int kHomeWeatherIconPx = 52;
 lv_obj_t* g_home_badge_timer = nullptr;
 lv_obj_t* g_home_badge_alarm = nullptr;
 lv_obj_t* g_home_badge_music = nullptr;
 lv_obj_t* g_home_badge_routine = nullptr;
+/* 首页分页：第 0 页为全屏小智首页，第 1、2 页为四宫格功能页（每页 2×2 四个功能按钮）。
+ * 每次左右滑动切换一页，点击图标盒进入对应功能页。 */
+constexpr int kHomePageCount = 3;
+constexpr int kHomeGridCols = 2;
+constexpr int kHomeGridRows = 2;
+constexpr int kHomeGridPerPage = kHomeGridCols * kHomeGridRows; /* 4 */
+constexpr int kHomeTileTotal = 8;
 lv_obj_t* g_home_pager = nullptr;
-lv_obj_t* g_home_dot[2] = {nullptr, nullptr};
+lv_obj_t* g_home_dot[kHomePageCount] = {nullptr};
 int g_home_page_index = 0;
 bool g_home_peek_played = false;
 lv_timer_t* g_home_peek_timer = nullptr;
 
 void UpdateHomePagerIndicator(int page_idx) {
-    g_home_page_index = (page_idx != 0) ? 1 : 0;
-    for (int i = 0; i < 2; ++i) {
+    g_home_page_index = (page_idx >= 0 && page_idx < kHomePageCount) ? page_idx : 0;
+    int cursor_x = 11;
+    for (int i = 0; i < kHomePageCount; ++i) {
         if (g_home_dot[i] == nullptr || !lv_obj_is_valid(g_home_dot[i])) {
             continue;
         }
         const bool active = (i == g_home_page_index);
-        lv_obj_set_size(g_home_dot[i], active ? 18 : 7, 7);
+        const int w = active ? 20 : 8;
+        lv_obj_set_size(g_home_dot[i], w, 8);
         lv_obj_set_style_bg_color(g_home_dot[i],
                                   active ? ui_theme::Accent() : ui_theme::BorderStrong(), 0);
-    }
-    if (g_home_dot[0] != nullptr && lv_obj_is_valid(g_home_dot[0])) {
-        lv_obj_align(g_home_dot[0], LV_ALIGN_LEFT_MID, 14, 0);
-    }
-    if (g_home_dot[1] != nullptr && lv_obj_is_valid(g_home_dot[1])) {
-        lv_obj_align(g_home_dot[1], LV_ALIGN_LEFT_MID, g_home_page_index == 0 ? 38 : 27, 0);
+        lv_obj_set_pos(g_home_dot[i], cursor_x, 10);
+        cursor_x += w + 5;
     }
 }
 
 void ScrollHomeToPage(int page_idx, bool animate) {
-    const int target = (page_idx != 0) ? 1 : 0;
+    const int target = std::clamp(page_idx, 0, kHomePageCount - 1);
     UpdateHomePagerIndicator(target);
     if (g_home_pager != nullptr && lv_obj_is_valid(g_home_pager)) {
         lv_obj_scroll_to_x(g_home_pager, target * ui_theme::kScreenW,
@@ -1034,16 +1277,103 @@ void ScrollHomeToPage(int page_idx, bool animate) {
     }
 }
 
-void OnHomePagerScrollEnd(lv_event_t* e) {
-    auto* pager = static_cast<lv_obj_t*>(lv_event_get_target(e));
-    if (pager == nullptr || !lv_obj_is_valid(pager)) {
-        return;
-    }
-    const int sx = lv_obj_get_scroll_x(pager);
-    UpdateHomePagerIndicator(sx >= ui_theme::kScreenW / 2 ? 1 : 0);
+void OnHomePagerDotClick(lv_event_t* e) {
+    const int idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+    ScrollHomeToPage(idx, true);
 }
 
-void OnHomePagerToggleClick(lv_event_t*) { ScrollHomeToPage(g_home_page_index == 0 ? 1 : 0, true); }
+/* 功能按钮点击判定：事件只绑在图标盒上，且只有“原地短按”才进入对应功能页。
+ * 一旦发生水平滑动、拖拽或跨页，立即取消点击，避免滑动时误进入功能。 */
+struct HomeTileTapInfo {
+    const char* page;
+    int index;
+};
+struct HomeTileTapState {
+    lv_obj_t* page = nullptr;
+    int start_x = 0;
+    int start_y = 0;
+    int start_scroll_x = 0;
+    uint32_t start_tick = 0;
+    bool active = false;
+};
+HomeTileTapState g_home_tile_tap;
+HomeTileTapInfo g_home_tile_info[kHomeTileTotal];
+
+void CancelHomeTileTap(lv_event_t*) { g_home_tile_tap.active = false; }
+
+/* 首页分页手势：LVGL 原生滚动带惯性抛掷，快速轻滑会一次跨 2~3 页。
+ * 关闭原生滚动后由 LV_EVENT_GESTURE 驱动，一次手势（gesture_sent 只置一次）
+ * 严格只前进/后退一页。 */
+void OnHomePagerGesture(lv_event_t*) {
+    const lv_indev_t* indev = lv_indev_get_act();
+    if (indev == nullptr) {
+        return;
+    }
+    const lv_dir_t dir = lv_indev_get_gesture_dir(indev);
+    if (dir != LV_DIR_LEFT && dir != LV_DIR_RIGHT) {
+        return;
+    }
+    CancelHomeTileTap(nullptr);
+    g_home_swipe_active = true;
+    ScrollHomeToPage(g_home_page_index + (dir == LV_DIR_LEFT ? 1 : -1), true);
+}
+
+void OnHomePagerPress(lv_event_t*) { g_home_swipe_active = false; }
+
+void OnHomeBigTilePointer(lv_event_t* e) {
+    const lv_event_code_t code = lv_event_get_code(e);
+    auto* info = static_cast<HomeTileTapInfo*>(lv_event_get_user_data(e));
+    lv_obj_t* page = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+    if (info == nullptr || info->page == nullptr || page == nullptr) {
+        return;
+    }
+
+    const lv_indev_t* indev = lv_indev_get_act();
+    lv_point_t pt = {0, 0};
+    if (indev != nullptr) {
+        lv_indev_get_point(indev, &pt);
+    }
+    const int scroll_x = (g_home_pager != nullptr && lv_obj_is_valid(g_home_pager))
+                             ? lv_obj_get_scroll_x(g_home_pager)
+                             : 0;
+
+    if (code == LV_EVENT_PRESSED) {
+        g_home_swipe_active = false;
+        g_home_tile_tap.page = page;
+        g_home_tile_tap.start_x = pt.x;
+        g_home_tile_tap.start_y = pt.y;
+        g_home_tile_tap.start_scroll_x = scroll_x;
+        g_home_tile_tap.start_tick = lv_tick_get();
+        g_home_tile_tap.active = (indev != nullptr);
+        return;
+    }
+
+    if (!g_home_tile_tap.active || g_home_tile_tap.page != page) {
+        return;
+    }
+    if (code == LV_EVENT_PRESS_LOST) {
+        g_home_tile_tap.active = false;
+        return;
+    }
+    if (code != LV_EVENT_RELEASED) {
+        return;
+    }
+    g_home_tile_tap.active = false;
+
+    const int dx = pt.x - g_home_tile_tap.start_x;
+    const int dy = pt.y - g_home_tile_tap.start_y;
+    const int adx = dx < 0 ? -dx : dx;
+    const int ady = dy < 0 ? -dy : dy;
+    const int scroll_delta = scroll_x - g_home_tile_tap.start_scroll_x;
+    const int abs_scroll_delta = scroll_delta < 0 ? -scroll_delta : scroll_delta;
+    const uint32_t elapsed = lv_tick_elaps(g_home_tile_tap.start_tick);
+
+    /* 位移 <= 12px、容器未滚动、短按 <= 600ms、且仍停在该页，才认定为点击 */
+    if (adx <= 12 && ady <= 12 && abs_scroll_delta <= 2 && elapsed <= 600 &&
+        g_home_page_index == info->index) {
+        UiManager::GetInstance().ShowPage(info->page);
+    }
+}
 
 void HomePeekAnimCb(void* obj, int32_t v) {
     auto* pager = static_cast<lv_obj_t*>(obj);
@@ -1200,256 +1530,444 @@ void RefreshHomeLiveState(const LiveDeviceInfo& info) {
     }
 }
 
-void CreateHomePage(lv_obj_t* parent) {
-    AddBackground(parent);
-    CreateStatusBar(parent, true);
+struct HomeTileSpec {
+    const char* icon;
+    const char* title;
+    const char* page;
+    lv_color_t fg;
+    lv_color_t bg;
+    lv_obj_t** badge_slot;
+    bool weather_glyph;
+    int icon_id;
+};
 
-    /* ---------- 1. 纯白纸感票据主卡（y=44..176, 444×132） ---------- */
+/* ---------------- 功能按钮矢量图标（原生尺寸绘制，无位图缩放模糊） ---------------- */
+void DrawIconLine(lv_obj_t* parent, int ox, int oy, const lv_point_precise_t* pts, int n,
+                  lv_color_t col, int width = 9) {
+    lv_obj_t* l = lv_line_create(parent);
+    Reset(l);
+    lv_line_set_points(l, pts, n);
+    lv_obj_set_pos(l, ox, oy);
+    lv_obj_set_style_line_width(l, width, 0);
+    lv_obj_set_style_line_color(l, col, 0);
+    lv_obj_set_style_line_rounded(l, true, 0);
+}
+
+void DrawIconCircle(lv_obj_t* parent, int x, int y, int d, lv_color_t col, int stroke = 0,
+                    bool filled = false) {
+    lv_obj_t* c = MakeRect(parent, d, d, filled ? col : lv_color_white(), LV_RADIUS_CIRCLE,
+                          filled ? LV_OPA_COVER : LV_OPA_TRANSP);
+    lv_obj_set_pos(c, x, y);
+    if (stroke > 0) {
+        lv_obj_set_style_border_width(c, stroke, 0);
+        lv_obj_set_style_border_color(c, col, 0);
+        lv_obj_set_style_border_opa(c, LV_OPA_COVER, 0);
+    }
+}
+
+/* 在 box_px×box_px 图标盒内绘制矢量图标：以原始 120×120 画布为基准整体等比放大，
+ * 坐标与线宽同步缩放，图标始终居中并尽量填满盒子。尺寸由调用方传入
+ * （对象刚创建时 get_width 依赖 layout 尚未生效）。 */
+void DrawBigTileIcon(lv_obj_t* box, int icon_id, lv_color_t fg, int box_px = 144) {
+    const double k = static_cast<double>(box_px) / 120.0;
+    auto S = [k](double v) { return static_cast<int>(std::lround(v * k)); };
+    auto SW = [k](int w) {
+        const int s = static_cast<int>(std::lround(w * k));
+        return s < 1 ? 1 : s;
+    };
+    switch (icon_id) {
+        case 0: { /* 计时器：表盘 + 指针 + 顶部按钮 */
+            static lv_point_precise_t hand1[2];
+            static lv_point_precise_t hand2[2];
+            hand1[0] = {S(60), S(60)};
+            hand1[1] = {S(60), S(30)};
+            hand2[0] = {S(60), S(60)};
+            hand2[1] = {S(84), S(74)};
+            DrawIconCircle(box, S(12), S(12), S(96), fg, SW(9));
+            DrawIconLine(box, 0, 0, hand1, 2, fg, SW(9));
+            DrawIconLine(box, 0, 0, hand2, 2, fg, SW(9));
+            DrawIconCircle(box, S(52), S(2), S(16), fg, 0, true);
+            break;
+        }
+        case 1: { /* 灵感盲盒：五角星 */
+            static lv_point_precise_t pts[11];
+            for (int i = 0; i <= 10; ++i) {
+                const double ang = (-90.0 + i * 36.0) * 3.141592653589793 / 180.0;
+                const double r = (i % 2 == 0) ? 52.0 : 22.0;
+                pts[i].x = static_cast<lv_value_precise_t>(60.0 * k + r * k * std::cos(ang));
+                pts[i].y = static_cast<lv_value_precise_t>(60.0 * k + r * k * std::sin(ang));
+            }
+            DrawIconLine(box, 0, 0, pts, 11, fg, SW(9));
+            break;
+        }
+        case 2: { /* 日常提醒：铃铛 */
+            static const int kDome[9][2] = {
+                {26, 78}, {26, 56}, {34, 38}, {48, 28}, {60, 26},
+                {72, 28}, {86, 38}, {94, 56}, {94, 78}};
+            static lv_point_precise_t dome[9];
+            static lv_point_precise_t base[2];
+            for (int i = 0; i < 9; ++i) {
+                dome[i].x = S(kDome[i][0]);
+                dome[i].y = S(kDome[i][1]);
+            }
+            base[0] = {S(22), S(78)};
+            base[1] = {S(98), S(78)};
+            DrawIconLine(box, 0, 0, dome, 9, fg, SW(9));
+            DrawIconLine(box, 0, 0, base, 2, fg, SW(9));
+            DrawIconCircle(box, S(52), S(82), S(16), fg, 0, true);
+            DrawIconCircle(box, S(54), S(14), S(12), fg, 0, true);
+            break;
+        }
+        case 3: { /* 闹钟：双铃 + 表盘 + 支脚 */
+            static lv_point_precise_t hand1[2];
+            static lv_point_precise_t hand2[2];
+            static lv_point_precise_t foot1[2];
+            static lv_point_precise_t foot2[2];
+            hand1[0] = {S(60), S(62)};
+            hand1[1] = {S(60), S(36)};
+            hand2[0] = {S(60), S(62)};
+            hand2[1] = {S(78), S(72)};
+            foot1[0] = {S(34), S(102)};
+            foot1[1] = {S(24), S(114)};
+            foot2[0] = {S(86), S(102)};
+            foot2[1] = {S(96), S(114)};
+            DrawIconCircle(box, S(16), S(18), S(88), fg, SW(9));
+            DrawIconCircle(box, S(8), S(8), S(26), fg, 0, true);
+            DrawIconCircle(box, S(86), S(8), S(26), fg, 0, true);
+            DrawIconLine(box, 0, 0, hand1, 2, fg, SW(9));
+            DrawIconLine(box, 0, 0, hand2, 2, fg, SW(9));
+            DrawIconLine(box, 0, 0, foot1, 2, fg, SW(9));
+            DrawIconLine(box, 0, 0, foot2, 2, fg, SW(9));
+            break;
+        }
+        case 4: { /* 学写字：铅笔 + 横线 */
+            static const int kBody[6][2] = {
+                {28, 94}, {40, 94}, {96, 38}, {82, 24}, {26, 80}, {28, 94}};
+            static lv_point_precise_t body[6];
+            static lv_point_precise_t tip[2];
+            static lv_point_precise_t baseline[2];
+            for (int i = 0; i < 6; ++i) {
+                body[i].x = S(kBody[i][0]);
+                body[i].y = S(kBody[i][1]);
+            }
+            tip[0] = {S(26), S(80)};
+            tip[1] = {S(28), S(94)};
+            baseline[0] = {S(20), S(110)};
+            baseline[1] = {S(104), S(110)};
+            DrawIconLine(box, 0, 0, body, 6, fg, SW(8));
+            DrawIconLine(box, 0, 0, tip, 2, fg, SW(8));
+            DrawIconLine(box, 0, 0, baseline, 2, fg, SW(8));
+            break;
+        }
+        case 5: { /* 在线音乐：双音符 */
+            static lv_point_precise_t stem1[2];
+            static lv_point_precise_t stem2[2];
+            static lv_point_precise_t beam[2];
+            stem1[0] = {S(46), S(88)};
+            stem1[1] = {S(46), S(26)};
+            stem2[0] = {S(98), S(76)};
+            stem2[1] = {S(98), S(16)};
+            beam[0] = {S(46), S(26)};
+            beam[1] = {S(98), S(16)};
+            DrawIconLine(box, 0, 0, stem1, 2, fg, SW(9));
+            DrawIconLine(box, 0, 0, stem2, 2, fg, SW(9));
+            DrawIconLine(box, 0, 0, beam, 2, fg, SW(10));
+            DrawIconCircle(box, S(26), S(74), S(26), fg, 0, true);
+            DrawIconCircle(box, S(78), S(62), S(26), fg, 0, true);
+            break;
+        }
+        case 6: { /* 天气：太阳 + 云朵 */
+            const lv_color_t sun_col = ui_theme::TileButterFg();
+            const lv_color_t cloud_col = ui_theme::IsDark() ? fg : lv_color_white();
+            DrawIconCircle(box, S(68), S(16), S(38), sun_col, 0, true);
+            DrawIconCircle(box, S(24), S(50), S(40), cloud_col, 0, true);
+            DrawIconCircle(box, S(50), S(42), S(48), cloud_col, 0, true);
+            lv_obj_t* base = MakeRect(box, S(78), S(34), cloud_col, LV_RADIUS_CIRCLE, LV_OPA_COVER);
+            lv_obj_set_pos(base, S(18), S(66));
+            break;
+        }
+        case 7: { /* 设置：齿轮 */
+            static lv_point_precise_t teeth[8][2];
+            DrawIconCircle(box, S(28), S(28), S(64), fg, SW(9));
+            DrawIconCircle(box, S(50), S(50), S(20), fg, 0, true);
+            for (int i = 0; i < 8; ++i) {
+                const double ang = i * 45.0 * 3.141592653589793 / 180.0;
+                teeth[i][0].x =
+                    static_cast<lv_value_precise_t>(60.0 * k + 34.0 * k * std::cos(ang));
+                teeth[i][0].y =
+                    static_cast<lv_value_precise_t>(60.0 * k + 34.0 * k * std::sin(ang));
+                teeth[i][1].x =
+                    static_cast<lv_value_precise_t>(60.0 * k + 52.0 * k * std::cos(ang));
+                teeth[i][1].y =
+                    static_cast<lv_value_precise_t>(60.0 * k + 52.0 * k * std::sin(ang));
+            }
+            for (int i = 0; i < 8; ++i) {
+                DrawIconLine(box, 0, 0, teeth[i], 2, fg, SW(10));
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+/* 四宫格功能卡标题：真机以 30px 全量字库为基准绕中心等比放大到目标像素（无缺字、不发虚），
+ * 模拟器由 FontResolver 按目标像素直接光栅化；单行居中。 */
+constexpr int kHomeGridTitlePx = 40;
+lv_obj_t* MakeBigTileTitle(lv_obj_t* parent, const char* text, lv_color_t col, int px) {
+#ifdef ESP_PLATFORM
+    constexpr int kBasePx = 30;
+    lv_obj_t* l = MakeLabel(parent, text, BigTileTitleFont(), col);
+    const int scale = px * 256 / kBasePx;
+    lv_obj_set_style_transform_scale_x(l, scale, 0);
+    lv_obj_set_style_transform_scale_y(l, scale, 0);
+    lv_obj_set_style_transform_pivot_x(l, LV_PCT(50), 0);
+    lv_obj_set_style_transform_pivot_y(l, LV_PCT(50), 0);
+#else
+    const lv_font_t* f = (g_font_resolver != nullptr) ? g_font_resolver(px) : Body();
+    lv_obj_t* l = MakeLabel(parent, text, f, col);
+#endif
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    return l;
+}
+
+/* 四宫格功能页（第 1、2 页）：每页 2×2 四张功能卡，每张为矢量图标盒 + 大字标题。
+ * 图标盒与标题均取当前卡片内尽量大的尺寸：216×194 卡片内放 144×144 居中图标盒 + 40px 标题。
+ * 只有 144×144 图标盒是有效点击区，卡片/页面/标题的空白处点击无反应；
+ * 且必须由无位移短按触发，滑动切页不会误进入功能。 */
+void CreateHomeGridPage(lv_obj_t* parent, const HomeTileSpec* specs, HomeTileTapInfo* infos) {
+    constexpr int kPadX = ui_theme::kPagePadX; /* 18 */
+    constexpr int kTopY = 42;                  /* 与首页票卡上沿对齐 */
+    constexpr int kGap = 12;
+    constexpr int kCardW = (ui_theme::kScreenW - kPadX * 2 - kGap) / 2; /* 216 */
+    constexpr int kCardH = 194; /* 两行 42..442，底边与首页小智卡对齐，距分页胶囊 6px */
+    constexpr int kIconPx = 144;
+    constexpr int kIconTop = 3;
+    constexpr int kTitleCy = 171; /* 标题视觉中心：图标盒底 147 与卡底 194 之间 */
+
+    for (int i = 0; i < kHomeGridPerPage; ++i) {
+        const int col = i % kHomeGridCols;
+        const int row = i / kHomeGridCols;
+        const HomeTileSpec& spec = specs[i];
+
+        lv_obj_t* card = MakeCard(parent, kCardW, kCardH, ui_theme::kRadiusHero);
+        lv_obj_set_pos(card, kPadX + col * (kCardW + kGap), kTopY + row * (kCardH + kGap));
+        if (ui_theme::IsDark()) {
+            lv_obj_set_style_bg_color(card, ui_theme::BgTileCard(), 0);
+            lv_obj_set_style_border_color(card, ui_theme::BorderTileCard(), 0);
+        }
+
+        const lv_color_t box_bg = ui_theme::IsDark() ? ui_theme::TileDarkIconBg() : spec.bg;
+        const lv_color_t icon_fg = ui_theme::IsDark() ? ui_theme::TileDarkIconFg() : spec.fg;
+        lv_obj_t* icon_box = MakeRect(card, kIconPx, kIconPx, box_bg, ui_theme::kRadiusHero);
+        lv_obj_align(icon_box, LV_ALIGN_TOP_MID, 0, kIconTop);
+        DrawBigTileIcon(icon_box, spec.icon_id, icon_fg, kIconPx);
+        EnableClick(icon_box, nullptr);
+        lv_obj_add_event_cb(icon_box, OnHomeBigTilePointer, LV_EVENT_PRESSED, &infos[i]);
+        lv_obj_add_event_cb(icon_box, OnHomeBigTilePointer, LV_EVENT_RELEASED, &infos[i]);
+        lv_obj_add_event_cb(icon_box, OnHomeBigTilePointer, LV_EVENT_PRESS_LOST, &infos[i]);
+
+        lv_obj_t* title = MakeBigTileTitle(card, spec.title, ui_theme::TextPrimary(), kHomeGridTitlePx);
+        lv_obj_set_width(title, kCardW - 8);
+        const int line_h = lv_font_get_line_height(lv_obj_get_style_text_font(title, LV_PART_MAIN));
+        lv_obj_align(title, LV_ALIGN_TOP_MID, 0, kTitleCy - line_h / 2);
+
+        if (spec.badge_slot != nullptr) {
+            const lv_color_t badge_fg = ui_theme::IsDark() ? ui_theme::Accent() : spec.fg;
+            lv_obj_t* badge = MakeText(card, "", badge_fg, TextSize::kBody, false);
+            lv_obj_align(badge, LV_ALIGN_TOP_RIGHT, -8, 6);
+            *(spec.badge_slot) = badge;
+        }
+    }
+}
+
+/* 第 0 页：全屏小智首页（票据主卡 + 小智待命胶囊），不含状态栏（由外层共享）。
+ * 480×480 圆角屏：主卡 444×268（上半区 184 留给 78px 大时钟 + 加高天气卡，
+ * 下半票根区 84 放 26px 日期/星期 + 108×50 大印章），
+ * 下方小智卡片压矮为 444×122（圆环/标题 24px/印章/箭头垂直居中）。 */
+void CreateHomeHeroPage(lv_obj_t* parent) {
     constexpr int kHeroX = ui_theme::kPagePadX;
-    constexpr int kHeroY = 44;
+    constexpr int kHeroY = 42;
     constexpr int kHeroW = ui_theme::kScreenW - kHeroX * 2; /* 444 */
-    constexpr int kHeroH = 132;
-    constexpr int kHeroDividerY = 90;
+    constexpr int kHeroH = 268;
+    constexpr int kHeroDividerY = 184;
+    constexpr int kWeatherW = 184;
+    constexpr int kWeatherH = 132;
 
     lv_obj_t* hero = MakeCard(parent, kHeroW, kHeroH, ui_theme::kRadiusHero);
     lv_obj_set_pos(hero, kHeroX, kHeroY);
 
-    /* 左侧超大时钟数字（48px，主字色） */
-    lv_obj_t* clock = MakeDigits(hero, "--:--", ui_theme::TextPrimary(), 48);
-    lv_obj_align(clock, LV_ALIGN_TOP_LEFT, 18, 20);
+    /* 左侧超大时钟数字（76px，真机由 48px Montserrat 等比放大，锚点左上避免偏移）。
+     * 76px 下 "00:00" 最宽约 220px，与右侧天气卡仍留 ~14px 间隙；
+     * 上半区 0..184 中心在 y=92：真机墨迹中心 ≈ y0 + 26*s，取 y0=52 视觉居中。 */
+    lv_obj_t* clock = MakeDigits(hero, "--:--", ui_theme::TextPrimary(), 76, 0, 0);
+    lv_obj_align(clock, LV_ALIGN_TOP_LEFT, 14, 52);
 
-    /* 右侧柔和天气内嵌卡（点击进天气页） */
-    lv_obj_t* weather = MakeRect(hero, 152, 66, ui_theme::BgCardCool(), ui_theme::kRadiusInset);
+    /* 右侧柔和天气内嵌卡（点击进天气页，高 132 与时钟区域协调）：
+     * 城市 20px、图标 52px、温度 40px、描述 20px */
+    lv_obj_t* weather = MakeRect(hero, kWeatherW, kWeatherH, ui_theme::BgCardCool(),
+                                 ui_theme::kRadiusInset);
     lv_obj_set_style_border_width(weather, ui_theme::kBorderW, 0);
     lv_obj_set_style_border_color(weather, ui_theme::BorderCard(), 0);
     lv_obj_set_style_border_opa(weather, LV_OPA_COVER, 0);
-    lv_obj_align(weather, LV_ALIGN_TOP_RIGHT, -14, 11);
+    lv_obj_align(weather, LV_ALIGN_TOP_RIGHT, -12, 26);
     EnableClick(weather, OnNavTo, const_cast<char*>("weather"));
 
-    g_home_weather_city =
-        MakeText(weather, "实时天气", ui_theme::TextSecondary(), TextSize::kSmall, false);
-    lv_obj_set_width(g_home_weather_city, 98);
+    g_home_weather_city = MakeStatusText(weather, "实时天气", ui_theme::TextSecondary());
+    lv_obj_set_width(g_home_weather_city, 104);
     lv_label_set_long_mode(g_home_weather_city, LV_LABEL_LONG_DOT);
-    lv_obj_align(g_home_weather_city, LV_ALIGN_TOP_LEFT, 10, 6);
+    lv_obj_align(g_home_weather_city, LV_ALIGN_TOP_LEFT, 10, 10);
 
-    g_home_weather_icon = CreateWeatherGlyphSlot(weather, 24);
-    lv_obj_align(g_home_weather_icon, LV_ALIGN_TOP_RIGHT, -8, 4);
-    SetWeatherGlyph(g_home_weather_icon, 1, 24);
+    g_home_weather_icon = CreateWeatherGlyphSlot(weather, kHomeWeatherIconPx);
+    lv_obj_align(g_home_weather_icon, LV_ALIGN_TOP_RIGHT, -8, 8);
+    SetWeatherGlyph(g_home_weather_icon, 1, kHomeWeatherIconPx);
 
-    g_home_weather_temp = MakeDigits(weather, "--°", ui_theme::TextPrimary(), 24);
-    lv_obj_align(g_home_weather_temp, LV_ALIGN_BOTTOM_LEFT, 10, -6);
+    g_home_weather_temp = MakeDigits(weather, "--°", ui_theme::TextPrimary(), 40, 0, 100);
+    lv_obj_align(g_home_weather_temp, LV_ALIGN_BOTTOM_LEFT, 12, -16);
 
-    g_home_weather_desc =
-        MakeText(weather, "点击查看", ui_theme::TextSecondary(), TextSize::kSmall, false);
-    lv_obj_set_width(g_home_weather_desc, 72);
+    g_home_weather_desc = MakeStatusText(weather, "点击查看", ui_theme::TextSecondary());
+    lv_obj_set_width(g_home_weather_desc, 92);
     lv_obj_set_style_text_align(g_home_weather_desc, LV_TEXT_ALIGN_RIGHT, 0);
     lv_label_set_long_mode(g_home_weather_desc, LV_LABEL_LONG_DOT);
-    lv_obj_align(g_home_weather_desc, LV_ALIGN_BOTTOM_RIGHT, -10, -8);
+    lv_obj_align(g_home_weather_desc, LV_ALIGN_BOTTOM_RIGHT, -10, -18);
 
-    /* 票据中间虚线分隔 + 两侧半圆模切缺口（随当前主题渐变 Y 自动插值匹配） */
+    /* 票据中间虚线分隔 + 两侧半圆模切缺口 */
     static const lv_point_precise_t kHomeDividerPts[2] = {{12, 0}, {kHeroW - 12, 0}};
     AddTicketDivider(hero, parent, kHeroX, kHeroY, kHeroW, kHeroDividerY,
                      ui_theme::NotchAtY(kHeroY + kHeroDividerY), kHomeDividerPts);
 
-    /* 底部票根区：左侧主题强调色日期 + 右侧在线状态纸印章 */
-    lv_obj_t* date = MakeText(hero, "--月--日 · --", ui_theme::Accent(), TextSize::kSmall, false);
-    lv_obj_align(date, LV_ALIGN_BOTTOM_LEFT, 18, -9);
+    /* 底部票根区（184..268，中心 y=226，相对 hero 中心 134 偏移 +92）：
+     * 左侧 26px 主题强调色日期/星期，右侧 108×50 在线状态纸印章（26px） */
+    lv_obj_t* date = MakeHomeTextPx(hero, "--月--日 · --", ui_theme::Accent(), kHomeDatePx, 0, 50);
+    lv_obj_align(date, LV_ALIGN_LEFT_MID, 20, 95);
     RegisterClock(clock, date);
     RefreshClocks(true);
 
-    g_home_online_stamp = MakeRect(hero, 56, 22, ui_theme::AccentSoft(), LV_RADIUS_CIRCLE);
+    g_home_online_stamp = MakeRect(hero, 108, 50, ui_theme::AccentSoft(), LV_RADIUS_CIRCLE);
     ui_theme::ApplyPaperStamp(g_home_online_stamp, ui_theme::AccentSoft(),
                               ui_theme::AccentBorder());
-    lv_obj_align(g_home_online_stamp, LV_ALIGN_BOTTOM_RIGHT, -16, -7);
+    lv_obj_align(g_home_online_stamp, LV_ALIGN_RIGHT_MID, -16, 92);
     g_home_online_label =
-        MakeText(g_home_online_stamp, "在线", ui_theme::Accent(), TextSize::kSmall, true);
+        MakeHomeTextPx(g_home_online_stamp, "在线", ui_theme::Accent(), kHomeStampPx, 50, 50);
     lv_obj_center(g_home_online_label);
+    lv_obj_set_style_translate_y(g_home_online_label, 4, 0);
 
-    /* ---------- 2. 悬浮胶囊待命条（y=184..236, 444×52） ---------- */
-    lv_obj_t* ai = MakeCard(parent, kHeroW, 52, ui_theme::kRadiusPill);
-    lv_obj_set_pos(ai, kHeroX, 184);
+    /* ---------- 小智待命胶囊（y=320..442, 444×122） ---------- */
+    lv_obj_t* ai = MakeCard(parent, kHeroW, 122, ui_theme::kRadiusHero);
+    lv_obj_set_pos(ai, kHeroX, 320);
     EnableClick(ai, OnNavTo, const_cast<char*>("ai"));
 
-    g_home_ring = MakeRect(ai, 32, 32, ui_theme::AccentSoft(), LV_RADIUS_CIRCLE);
-    lv_obj_align(g_home_ring, LV_ALIGN_LEFT_MID, 12, 0);
-    g_home_orb = MakeRect(g_home_ring, 14, 14, ui_theme::Accent(), LV_RADIUS_CIRCLE);
+    g_home_ring = MakeRect(ai, 92, 92, ui_theme::AccentSoft(), LV_RADIUS_CIRCLE);
+    lv_obj_align(g_home_ring, LV_ALIGN_LEFT_MID, 20, 0);
+    g_home_orb = MakeRect(g_home_ring, 42, 42, ui_theme::Accent(), LV_RADIUS_CIRCLE);
     lv_obj_center(g_home_orb);
 
-    g_home_ai_title = MakeText(ai, "小智正在待命", ui_theme::TextPrimary(), TextSize::kBody, false);
-    lv_obj_set_width(g_home_ai_title, 248);
+    g_home_ai_title = MakeHomeAiTitle(ai, "小智正在待命", ui_theme::TextPrimary());
+    lv_obj_set_width(g_home_ai_title, 220);
     lv_label_set_long_mode(g_home_ai_title, LV_LABEL_LONG_DOT);
-    lv_obj_align(g_home_ai_title, LV_ALIGN_LEFT_MID, 54, 0);
+    lv_obj_align(g_home_ai_title, LV_ALIGN_LEFT_MID, 122, 0);
 
-    g_home_ai_stamp = MakeRect(ai, 62, 24, ui_theme::AccentSoft(), LV_RADIUS_CIRCLE);
+    g_home_ai_stamp = MakeRect(ai, 92, 44, ui_theme::AccentSoft(), LV_RADIUS_CIRCLE);
     ui_theme::ApplyPaperStamp(g_home_ai_stamp, ui_theme::AccentSoft(), ui_theme::AccentBorder());
-    lv_obj_align(g_home_ai_stamp, LV_ALIGN_RIGHT_MID, -36, 0);
+    lv_obj_align(g_home_ai_stamp, LV_ALIGN_RIGHT_MID, -52, 0);
     EnableClick(g_home_ai_stamp, OnAiMic, nullptr);
     lv_obj_clear_flag(g_home_ai_stamp, LV_OBJ_FLAG_EVENT_BUBBLE);
-    g_home_ai_stamp_label =
-        MakeText(g_home_ai_stamp, "待命", ui_theme::Accent(), TextSize::kSmall, true);
+    g_home_ai_stamp_label = MakeStatusText(g_home_ai_stamp, "待命", ui_theme::Accent());
     lv_obj_center(g_home_ai_stamp_label);
+    lv_obj_set_style_translate_y(g_home_ai_stamp_label, 4, 0);
 
-    lv_obj_t* ai_chev = MakeIcon20(ai, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT, ui_theme::Accent());
-    lv_obj_align(ai_chev, LV_ALIGN_RIGHT_MID, -10, 0);
+    lv_obj_t* ai_chev = MakeScaled(ai, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT,
+                                   &font_material_symbols_30_4, ui_theme::Accent(),
+                                   28 * 256 / 30, true);
+    lv_obj_align(ai_chev, LV_ALIGN_RIGHT_MID, -12, 0);
+}
 
-    /* ---------- 3. 底部两页可左右滑动功能区（y=244..444, 480×200） ---------- */
+void CreateHomePage(lv_obj_t* parent) {
+    AddBackground(parent);
+
+    /* ---------- 首页分页容器（第 0 页小智首页，第 1、2 页四宫格功能页） ---------- */
     g_home_pager = lv_obj_create(parent);
     Reset(g_home_pager);
-    lv_obj_set_pos(g_home_pager, 0, 244);
-    lv_obj_set_size(g_home_pager, ui_theme::kScreenW, 200);
+    lv_obj_set_pos(g_home_pager, 0, 0);
+    lv_obj_set_size(g_home_pager, ui_theme::kScreenW, ui_theme::kScreenH);
     lv_obj_add_flag(g_home_pager, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(g_home_pager, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(g_home_pager, LV_OBJ_FLAG_SCROLL_ONE);
+    /* 关闭原生滚动/惯性：只由 LV_EVENT_GESTURE 程序化切页，一次手势严格一页 */
+    lv_obj_clear_flag(g_home_pager, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(g_home_pager, LV_OBJ_FLAG_SCROLL_MOMENTUM);
     lv_obj_clear_flag(g_home_pager, LV_OBJ_FLAG_SCROLL_ELASTIC);
+    /* 截断滚动链：否则 LVGL 会继续向上找可滚动的页面容器并产生弹性滚动 */
+    lv_obj_clear_flag(g_home_pager, LV_OBJ_FLAG_SCROLL_CHAIN);
     lv_obj_clear_flag(g_home_pager, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_scroll_dir(g_home_pager, LV_DIR_HOR);
     lv_obj_set_scroll_snap_x(g_home_pager, LV_SCROLL_SNAP_START);
     lv_obj_set_scrollbar_mode(g_home_pager, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_event_cb(g_home_pager, OnHomePagerScrollEnd, LV_EVENT_SCROLL_END, nullptr);
 
-    /* --- 第一页（x=0）：3列×2行六宫格（计时器/灵感盲盒/日常提醒 | 闹钟/学写字/在线音乐） --- */
-    lv_obj_t* page1 = lv_obj_create(g_home_pager);
-    Reset(page1);
-    lv_obj_set_pos(page1, 0, 0);
-    lv_obj_set_size(page1, ui_theme::kScreenW, 200);
-    lv_obj_add_flag(page1, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(page1, LV_OBJ_FLAG_SNAPPABLE);
-    lv_obj_add_flag(page1, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
-    lv_obj_clear_flag(page1, LV_OBJ_FLAG_GESTURE_BUBBLE);
-
-    struct TileSpec {
-        const char* icon;
-        const char* title;
-        const char* page;
-        lv_color_t fg;
-        lv_color_t bg;
-        lv_obj_t** badge_slot;
+    auto make_pager_page = [&]() {
+        lv_obj_t* page = lv_obj_create(g_home_pager);
+        Reset(page);
+        lv_obj_set_size(page, ui_theme::kScreenW, ui_theme::kScreenH);
+        lv_obj_add_flag(page, LV_OBJ_FLAG_CLICKABLE);
+        /* GESTURE_BUBBLE 关闭：手势事件最终落在本页，交给 OnHomePagerGesture */
+        lv_obj_clear_flag(page, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_add_event_cb(page, OnHomePagerPress, LV_EVENT_PRESSED, nullptr);
+        lv_obj_add_event_cb(page, OnHomePagerGesture, LV_EVENT_GESTURE, nullptr);
+        return page;
     };
-    const TileSpec tiles[6] = {
+
+    /* 第 0 页：全屏小智首页 */
+    lv_obj_t* hero_page = make_pager_page();
+    lv_obj_set_pos(hero_page, 0, 0);
+    CreateHomeHeroPage(hero_page);
+
+    /* 第 1、2 页：四宫格功能按钮（每页 2×2 四个），顺序与之前六宫格 + 天气/设置一致 */
+    const HomeTileSpec tiles[kHomeTileTotal] = {
         {MATERIAL_SYMBOLS_SCHEDULE, "计时器", "timer", ui_theme::TileApricotFg(),
-         ui_theme::TileApricotBg(), &g_home_badge_timer},
+         ui_theme::TileApricotBg(), &g_home_badge_timer, false, 0},
         {MATERIAL_SYMBOLS_STAR, "灵感盲盒", "ideabox", ui_theme::TileMistFg(),
-         ui_theme::TileMistBg(), nullptr},
+         ui_theme::TileMistBg(), nullptr, false, 1},
         {MATERIAL_SYMBOLS_NOTIFICATIONS, "日常提醒", "routine", ui_theme::TileSageFg(),
-         ui_theme::TileSageBg(), &g_home_badge_routine},
+         ui_theme::TileSageBg(), &g_home_badge_routine, false, 2},
         {MATERIAL_SYMBOLS_ALARM, "闹钟", "alarm", ui_theme::TileButterFg(),
-         ui_theme::TileButterBg(), &g_home_badge_alarm},
+         ui_theme::TileButterBg(), &g_home_badge_alarm, false, 3},
         {MATERIAL_SYMBOLS_EDIT_SQUARE, "学写字", "hanzi", ui_theme::TileEucalyptusFg(),
-         ui_theme::TileEucalyptusBg(), nullptr},
+         ui_theme::TileEucalyptusBg(), nullptr, false, 4},
         {MATERIAL_SYMBOLS_MUSIC_NOTE, "在线音乐", "music", ui_theme::TileMintFg(),
-         ui_theme::TileMintBg(), &g_home_badge_music},
-    };
-    for (int i = 0; i < 6; ++i) {
-        const int col = i % 3;
-        const int row = i / 3;
-        constexpr int margin_x = ui_theme::kPagePadX;
-        constexpr int total_w = ui_theme::kScreenW - margin_x * 2;
-        constexpr int gap_x = ui_theme::kGridGapX;
-        constexpr int tile_w = (total_w - gap_x * 2) / 3;
-        constexpr int tile_h = 92;
-        const int x = margin_x + col * (tile_w + gap_x);
-        const int y = row * (tile_h + 8);
-
-        lv_obj_t* tile = MakeCard(page1, tile_w, tile_h, ui_theme::kRadiusCard);
-        if (ui_theme::IsDark()) {
-            lv_obj_set_style_bg_color(tile, ui_theme::BgTileCard(), 0);
-            lv_obj_set_style_border_color(tile, ui_theme::BorderTileCard(), 0);
-        }
-        lv_obj_set_pos(tile, x, y);
-        EnableClick(tile, OnNavTo, const_cast<char*>(tiles[i].page));
-
-        const lv_color_t box_bg = ui_theme::IsDark() ? ui_theme::TileDarkIconBg() : tiles[i].bg;
-        const lv_color_t icon_fg = ui_theme::IsDark() ? ui_theme::TileDarkIconFg() : tiles[i].fg;
-        lv_obj_t* icon_box = MakeRect(tile, 40, 40, box_bg, ui_theme::kRadiusTileIcon);
-        lv_obj_align(icon_box, LV_ALIGN_TOP_MID, 0, 12);
-        lv_obj_t* ic = MakeIcon20(icon_box, tiles[i].icon, icon_fg);
-        lv_obj_center(ic);
-
-        lv_obj_t* tt =
-            MakeText(tile, tiles[i].title, ui_theme::TextPrimary(), TextSize::kBody, true);
-        lv_obj_align(tt, LV_ALIGN_BOTTOM_MID, 0, -11);
-
-        if (tiles[i].badge_slot != nullptr) {
-            const lv_color_t badge_fg = ui_theme::IsDark() ? ui_theme::Accent() : tiles[i].fg;
-            lv_obj_t* badge = MakeText(tile, "", badge_fg, TextSize::kSmall, false);
-            lv_obj_align(badge, LV_ALIGN_TOP_RIGHT, -8, 6);
-            *(tiles[i].badge_slot) = badge;
-        }
-    }
-
-    /* --- 第二页（x=480）：天气 + 设置（全区域空白处均支持右滑返回首屏） --- */
-    lv_obj_t* page2 = lv_obj_create(g_home_pager);
-    Reset(page2);
-    lv_obj_set_pos(page2, ui_theme::kScreenW, 0);
-    lv_obj_set_size(page2, ui_theme::kScreenW, 200);
-    lv_obj_add_flag(page2, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(page2, LV_OBJ_FLAG_SNAPPABLE);
-    lv_obj_add_flag(page2, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
-    lv_obj_clear_flag(page2, LV_OBJ_FLAG_GESTURE_BUBBLE);
-
-    struct Page2Tile {
-        const char* icon;
-        const char* title;
-        const char* page;
-        lv_color_t fg;
-        lv_color_t bg;
-        bool weather_glyph;
-    };
-    const Page2Tile p2_tiles[2] = {
+         ui_theme::TileMintBg(), &g_home_badge_music, false, 5},
         {MATERIAL_SYMBOLS_BRIGHTNESS_6, "天气", "weather", ui_theme::TileMistFg(),
-         ui_theme::TileMistBg(), true},
+         ui_theme::TileMistBg(), nullptr, true, 6},
         {MATERIAL_SYMBOLS_SETTINGS, "设置", "settings", ui_theme::TileSageFg(),
-         ui_theme::TileSageBg(), false},
+         ui_theme::TileSageBg(), nullptr, false, 7},
     };
-    for (int i = 0; i < 2; ++i) {
-        constexpr int margin_x = ui_theme::kPagePadX;
-        constexpr int total_w = ui_theme::kScreenW - margin_x * 2;
-        constexpr int gap_x = ui_theme::kGridGapX;
-        constexpr int tile_w = (total_w - gap_x * 2) / 3;
-        constexpr int tile_h = 92;
-        const int x = margin_x + i * (tile_w + gap_x);
-
-        lv_obj_t* tile = MakeCard(page2, tile_w, tile_h, ui_theme::kRadiusCard);
-        if (ui_theme::IsDark()) {
-            lv_obj_set_style_bg_color(tile, ui_theme::BgTileCard(), 0);
-            lv_obj_set_style_border_color(tile, ui_theme::BorderTileCard(), 0);
+    for (int p = 0; p + 1 < kHomePageCount; ++p) {
+        lv_obj_t* page = make_pager_page();
+        lv_obj_set_pos(page, (p + 1) * ui_theme::kScreenW, 0);
+        const int base = p * kHomeGridPerPage;
+        for (int j = 0; j < kHomeGridPerPage; ++j) {
+            g_home_tile_info[base + j].page = tiles[base + j].page;
+            g_home_tile_info[base + j].index = p + 1; /* 所在分页号，切页途中/之后屏蔽点击 */
         }
-        lv_obj_set_pos(tile, x, 0);
-        EnableClick(tile, OnNavTo, const_cast<char*>(p2_tiles[i].page));
-
-        const lv_color_t box_bg = ui_theme::IsDark() ? ui_theme::TileDarkIconBg() : p2_tiles[i].bg;
-        const lv_color_t icon_fg = ui_theme::IsDark() ? ui_theme::TileDarkIconFg() : p2_tiles[i].fg;
-        lv_obj_t* icon_box = MakeRect(tile, 40, 40, box_bg, ui_theme::kRadiusTileIcon);
-        lv_obj_align(icon_box, LV_ALIGN_TOP_MID, 0, 12);
-        if (p2_tiles[i].weather_glyph) {
-            lv_obj_t* wg = CreateWeatherGlyphSlot(icon_box, 26);
-            lv_obj_center(wg);
-            SetWeatherGlyph(wg, 1, 26);
-        } else {
-            lv_obj_t* ic = MakeIcon20(icon_box, p2_tiles[i].icon, icon_fg);
-            lv_obj_center(ic);
-        }
-
-        lv_obj_t* tt =
-            MakeText(tile, p2_tiles[i].title, ui_theme::TextPrimary(), TextSize::kBody, true);
-        lv_obj_align(tt, LV_ALIGN_BOTTOM_MID, 0, -11);
+        CreateHomeGridPage(page, &tiles[base], &g_home_tile_info[base]);
     }
 
-    /* ---------- 4. 底部极简分页圆点（y=446..472，无多余文字，点击圆点亦可切换） ---------- */
+    /* ---------- 共享顶部状态栏（浮于分页容器之上，所有页统一显示） ---------- */
+    CreateStatusBar(parent, true);
+
+    /* ---------- 底部分页圆点（3 个：首页 + 两组四宫格，点击可直达对应页） ---------- */
     lv_obj_t* nav_hint =
-        MakeRect(parent, 60, 24, ui_theme::BgCard(), LV_RADIUS_CIRCLE, LV_OPA_TRANSP);
-    lv_obj_align(nav_hint, LV_ALIGN_BOTTOM_MID, 0, -6);
-    EnableClick(nav_hint, OnHomePagerToggleClick, nullptr);
+        MakeRect(parent, 68, 28, ui_theme::BgCard(), LV_RADIUS_CIRCLE, LV_OPA_90);
+    lv_obj_align(nav_hint, LV_ALIGN_BOTTOM_MID, 0, -4);
+    for (int i = 0; i < kHomePageCount; ++i) {
+        g_home_dot[i] = MakeRect(nav_hint, 8, 8, ui_theme::BorderStrong(), LV_RADIUS_CIRCLE);
+        EnableClick(g_home_dot[i], OnHomePagerDotClick,
+                    reinterpret_cast<void*>(static_cast<intptr_t>(i)));
+    }
 
-    g_home_dot[0] = MakeRect(nav_hint, 18, 7, ui_theme::Accent(), LV_RADIUS_CIRCLE);
-    lv_obj_align(g_home_dot[0], LV_ALIGN_LEFT_MID, 14, 0);
-    g_home_dot[1] = MakeRect(nav_hint, 7, 7, ui_theme::BorderStrong(), LV_RADIUS_CIRCLE);
-    lv_obj_align(g_home_dot[1], LV_ALIGN_LEFT_MID, 38, 0);
-
-    int initial_page = g_home_page_index;
+    int initial_page = 0;
 #ifndef ESP_PLATFORM
-    if (const char* hp = std::getenv("XZS_HOME_PAGE"); hp != nullptr && hp[0] == '2') {
-        initial_page = 1;
+    if (const char* hp = std::getenv("XZS_HOME_PAGE"); hp != nullptr) {
+        const int p = std::atoi(hp);
+        if (p >= 0 && p < kHomePageCount) {
+            initial_page = p;
+        }
     }
 #endif
     ScrollHomeToPage(initial_page, false);
@@ -1582,6 +2100,74 @@ void AiEnqueueChat(const char* role, const std::string& text) {
     ++g_ai_chat_revision;
 }
 
+/* ================= AI 对话消息排版 =================
+ * 正文目标字号 40px：模拟器由 FontResolver 直接按 40px 光栅化；
+ * 真机内置全量中文点阵最大只有 30px，超出部分以 30px 字库做 transform 等比放大，
+ * 并按缩放比例反推基准换行宽度、换算视觉高度，保证 40px 下每行 8 个汉字、气泡与文字精确贴合。 */
+constexpr int kAiRowW = 440;
+constexpr int kAiAvatarPx = 44;
+constexpr int kAiAvatarGap = 10;
+constexpr int kAiBubbleW = 372;
+constexpr int kAiBubblePadH = 16;
+constexpr int kAiBubblePadV = 18;
+constexpr int kAiTextW = kAiBubbleW - kAiBubblePadH * 2; /* 340 → 40px 每行 8 个汉字 */
+constexpr int kAiSysPillW = 360;
+constexpr int kAiSysPadH = 16;
+constexpr int kAiSysPadV = 16;
+constexpr int kAiSysTextW = kAiSysPillW - kAiSysPadH * 2; /* 328 → 每行 8 个汉字 */
+constexpr int kAiBodyPx = 40;
+constexpr int kAiBasePx = 30;
+
+/* 头像内「智/我」：30px 原生字库，44px 头像内居中 */
+const lv_font_t* AiAvatarFont() {
+#ifdef ESP_PLATFORM
+    return BigTileTitleFont();
+#else
+    return (g_font_resolver != nullptr) ? g_font_resolver(kAiBasePx) : Body();
+#endif
+}
+
+/* 在已设好内边距的 parent 内创建消息正文标签：
+ * text_h_out 输出正文视觉高度（撑开气泡），line_h_out 输出单行视觉行高（头像对齐用）。 */
+lv_obj_t* AiCreateBodyLabel(lv_obj_t* parent, const char* text, lv_color_t color, int text_w,
+                            int* text_h_out, int* line_h_out) {
+#ifdef ESP_PLATFORM
+    const lv_font_t* font = BigTileTitleFont(); /* 30px 全量字库 */
+    const int scale = kAiBodyPx * 256 / kAiBasePx;
+    const int base_w = (text_w * kAiBasePx + kAiBodyPx - 1) / kAiBodyPx;
+    lv_point_t sz{0, 0};
+    lv_text_get_size(&sz, text, font, 0, 0, base_w, LV_TEXT_FLAG_NONE);
+    lv_obj_t* label = MakeLabel(parent, text, font, color);
+    lv_obj_set_width(label, base_w);
+    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_transform_scale_x(label, scale, 0);
+    lv_obj_set_style_transform_scale_y(label, scale, 0);
+    lv_obj_set_style_transform_pivot_x(label, 0, 0);
+    lv_obj_set_style_transform_pivot_y(label, 0, 0);
+    if (text_h_out != nullptr) {
+        *text_h_out = (sz.y * scale + 255) >> 8;
+    }
+    if (line_h_out != nullptr) {
+        *line_h_out = (lv_font_get_line_height(font) * scale + 255) >> 8;
+    }
+    return label;
+#else
+    const lv_font_t* font = (g_font_resolver != nullptr) ? g_font_resolver(kAiBodyPx) : Body();
+    lv_point_t sz{0, 0};
+    lv_text_get_size(&sz, text, font, 0, 0, text_w, LV_TEXT_FLAG_NONE);
+    lv_obj_t* label = MakeLabel(parent, text, font, color);
+    lv_obj_set_width(label, text_w);
+    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+    if (text_h_out != nullptr) {
+        *text_h_out = sz.y;
+    }
+    if (line_h_out != nullptr) {
+        *line_h_out = lv_font_get_line_height(font);
+    }
+    return label;
+#endif
+}
+
 void AiAddBubble(const char* role, const std::string& text) {
     if (g_ai_log == nullptr || !lv_obj_is_valid(g_ai_log)) {
         return;
@@ -1589,56 +2175,59 @@ void AiAddBubble(const char* role, const std::string& text) {
     const bool user = std::strcmp(role, "user") == 0;
     const bool sys = std::strcmp(role, "system") == 0;
 
-    /* 每条消息放在 440px 全宽行容器里，左右配 34×34 纸感头像（「智」/「我」） */
+    /* 每条消息放在 440px 全宽行容器里，左右配 44×44 纸感头像（「智」/「我」） */
     lv_obj_t* row = lv_obj_create(g_ai_log);
     Reset(row);
-    lv_obj_set_width(row, 440);
+    lv_obj_set_width(row, kAiRowW);
     lv_obj_set_height(row, LV_SIZE_CONTENT);
 
     if (sys) {
         lv_obj_t* pill =
-            MakeRect(row, 340, LV_SIZE_CONTENT, ui_theme::BgCardInset(), ui_theme::kRadiusInset);
+            MakeRect(row, kAiSysPillW, 10, ui_theme::BgCardInset(), ui_theme::kRadiusInset);
         lv_obj_set_style_border_width(pill, ui_theme::kBorderW, 0);
         lv_obj_set_style_border_color(pill, ui_theme::BorderCard(), 0);
         lv_obj_set_style_border_opa(pill, LV_OPA_COVER, 0);
-        lv_obj_set_style_pad_hor(pill, 12, 0);
-        lv_obj_set_style_pad_ver(pill, 7, 0);
+        lv_obj_set_style_pad_hor(pill, kAiSysPadH, 0);
+        lv_obj_set_style_pad_ver(pill, kAiSysPadV, 0);
         lv_obj_align(pill, LV_ALIGN_TOP_MID, 0, 0);
-        lv_obj_t* label =
-            MakeText(pill, text.c_str(), ui_theme::TextSecondary(), TextSize::kSmall, false);
-        lv_obj_set_width(label, 316);
+        int text_h = 0;
+        lv_obj_t* label = AiCreateBodyLabel(pill, text.c_str(), ui_theme::TextSecondary(),
+                                            kAiSysTextW, &text_h, nullptr);
         lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
-        lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+        lv_obj_set_height(pill, text_h + kAiSysPadV * 2);
         return;
     }
 
     lv_obj_t* avatar =
-        MakeRect(row, 34, 34, user ? ui_theme::TileMistBg() : ui_theme::AccentForestSoft(),
+        MakeRect(row, kAiAvatarPx, kAiAvatarPx, user ? ui_theme::TileMistBg() : ui_theme::AccentForestSoft(),
                  ui_theme::kRadiusControl);
     lv_obj_set_style_border_width(avatar, ui_theme::kBorderW, 0);
     lv_obj_set_style_border_color(
         avatar, user ? ui_theme::BorderCard() : ui_theme::AccentForestBorder(), 0);
     lv_obj_set_style_border_opa(avatar, LV_OPA_COVER, 0);
-    lv_obj_align(avatar, user ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT, 0, 0);
-    lv_obj_t* av_lbl =
-        MakeText(avatar, user ? "我" : "智",
-                 user ? ui_theme::TileMistFg() : ui_theme::AccentForest(), TextSize::kSmall, true);
-    lv_obj_center(av_lbl);
 
-    lv_obj_t* bubble = MakeRect(row, 342, LV_SIZE_CONTENT,
-                                user ? ui_theme::AccentForestSoft() : ui_theme::BgCard(), 18);
+    lv_obj_t* bubble = MakeRect(row, kAiBubbleW, 10,
+                                user ? ui_theme::AccentForestSoft() : ui_theme::BgCard(), 22);
     lv_obj_set_style_border_width(bubble, ui_theme::kBorderW, 0);
     lv_obj_set_style_border_color(
         bubble, user ? ui_theme::AccentForestBorder() : ui_theme::BorderCard(), 0);
     lv_obj_set_style_border_opa(bubble, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_hor(bubble, 14, 0);
-    lv_obj_set_style_pad_ver(bubble, 10, 0);
-    lv_obj_align(bubble, user ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT, user ? -44 : 44, 0);
+    lv_obj_set_style_pad_hor(bubble, kAiBubblePadH, 0);
+    lv_obj_set_style_pad_ver(bubble, kAiBubblePadV, 0);
+    lv_obj_align(bubble, user ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT,
+                 user ? -(kAiAvatarPx + kAiAvatarGap) : (kAiAvatarPx + kAiAvatarGap), 0);
 
-    lv_obj_t* label =
-        MakeText(bubble, text.c_str(), ui_theme::TextPrimary(), TextSize::kBody, false);
-    lv_obj_set_width(label, 314);
-    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+    int text_h = 0;
+    int line_h = 0;
+    AiCreateBodyLabel(bubble, text.c_str(), ui_theme::TextPrimary(), kAiTextW, &text_h, &line_h);
+    lv_obj_set_height(bubble, text_h + kAiBubblePadV * 2);
+
+    /* 头像与其内文字对齐气泡第一行文字（行盒）中心，而不是顶对齐气泡上沿 */
+    const int avatar_y = kAiBubblePadV + (line_h - kAiAvatarPx) / 2;
+    lv_obj_align(avatar, user ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT, 0, avatar_y);
+    lv_obj_t* av_lbl = MakeLabel(avatar, user ? "我" : "智", AiAvatarFont(),
+                                 user ? ui_theme::TileMistFg() : ui_theme::AccentForest());
+    lv_obj_center(av_lbl);
 }
 
 void AiDrainChatQueue() {
@@ -1766,8 +2355,9 @@ void CreateAiPage(lv_obj_t* parent) {
 
     lv_obj_t* back = MakeBackButton(parent, OnBack);
     lv_obj_set_pos(back, ui_theme::kPagePadX, 46);
-    lv_obj_t* title = MakeText(parent, "AI 对话", ui_theme::TextPrimary(), TextSize::kTitle, true);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 48);
+    lv_obj_t* title =
+        MakeHeaderTitle(parent, "AI 对话", ui_theme::TextStatusBar());
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, kHeaderTitleY);
 
     /* 右上角状态印章胶囊（待命半透薄荷白 / 对话中森林绿实底，点击也可快捷启停对话） */
     g_ai_pill = MakeRect(parent, 74, 30, ui_theme::HeaderChipBg(), ui_theme::kRadiusPill,
@@ -1835,14 +2425,177 @@ constexpr int kPresetCount = 4;
 constexpr int kPresetSec[kPresetCount] = {60, 180, 300, 600};
 constexpr const char* kPresetText[kPresetCount] = {"1 分钟", "3 分钟", "5 分钟", "10 分钟"};
 
-lv_obj_t* g_timer_arc = nullptr;
+/* 计时器四色圆环：4 色 × 5 段 = 20 段，从 12 点顺时针依次为 红 / 黄 / 绿 / 青。 */
+constexpr int kTimerSegCount = 20;
+constexpr int kTimerSegPerColor = 5;
+constexpr uint32_t kTimerSegColors[4] = {0xFE0400, 0xF6D400, 0x0FFC53, 0x03E4FC};
+constexpr float kTimerSegPi = 3.14159265358979f;
+constexpr float kTimerRingPx = 376.0f;
+constexpr float kTimerRingOuterR = 188.0f;
+constexpr float kTimerRingThick = 24.0f; /* 段厚（16px 的 1.5 倍） */
+constexpr float kTimerRingCorner = 3.0f; /* 断口拐角半径 */
+constexpr float kTimerSegSpanDeg = 16.5f; /* 每段圆心角：缝隙约 4.7px */
+lv_obj_t* g_timer_segs[kTimerSegCount] = {};        /* 亮色填充层 */
+int g_timer_seg_state[kTimerSegCount] = {};         /* 0=熄灭 1=整段亮 2=部分剩余 */
+int g_timer_seg_q[kTimerSegCount] = {};             /* 部分剩余量化值，避免重复栅格化 */
+
+/* 每段圆角弧形预渲染为 A8 蒙版（完整段 + 运行中当前段的部分弧形），
+ * 运行时只用 image_recolor 上色，设备端零变换绘制。 */
+struct TimerSegMask {
+    lv_image_dsc_t dsc{};
+    uint8_t* data = nullptr;
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+};
+TimerSegMask g_timer_masks[kTimerSegCount];
+TimerSegMask g_timer_dyn_masks[kTimerSegCount];
+bool g_timer_masks_ready = false;
+
+uint8_t* AllocTimerMaskBuf(size_t n) {
+#ifdef ESP_PLATFORM
+    void* p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+    if (p == nullptr) {
+        p = lv_malloc(n);
+    }
+    return static_cast<uint8_t*>(p);
+#else
+    return static_cast<uint8_t*>(lv_malloc(n));
+#endif
+}
+
+void InitTimerMaskDsc(TimerSegMask& m, int x, int y, int w, int h, uint8_t* data) {
+    m.x = x;
+    m.y = y;
+    m.w = w;
+    m.h = h;
+    m.data = data;
+    m.dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    m.dsc.header.cf = LV_COLOR_FORMAT_A8;
+    m.dsc.header.flags = 0;
+    m.dsc.header.w = static_cast<uint32_t>(w);
+    m.dsc.header.h = static_cast<uint32_t>(h);
+    m.dsc.header.stride = static_cast<uint32_t>(w);
+    m.dsc.data_size = static_cast<uint32_t>(w * h);
+    m.dsc.data = data;
+}
+
+/* 将一段圆角弧形栅格化到 out（整环 376×376 局部坐标，区域 x0..x0+w-1, y0..y0+h-1）。
+ * mid/half_span 为弧中点与半圆心角（弧度，自 12 点顺时针）。 */
+void RasterTimerSegMask(uint8_t* out, int x0, int y0, int w, int h, float mid, float half_span) {
+    constexpr float kCx = kTimerRingPx * 0.5f;
+    constexpr float kCy = kTimerRingPx * 0.5f;
+    constexpr float kR2 = kTimerRingOuterR;
+    constexpr float kR1 = kR2 - kTimerRingThick;
+    constexpr float kCorner = kTimerRingCorner;
+    constexpr int kSS = 4; /* 4×4 超采样抗锯齿 */
+    const float sin_mid = std::sin(mid);
+    const float cos_mid = std::cos(mid);
+    const float sin_h = std::sin(half_span);
+    const float cos_h = std::cos(half_span);
+    const float tan_h = sin_h / cos_h;
+    for (int py = 0; py < h; ++py) {
+        for (int px = 0; px < w; ++px) {
+            int cov = 0;
+            for (int sy = 0; sy < kSS; ++sy) {
+                for (int sx = 0; sx < kSS; ++sx) {
+                    const float fx = x0 + px + (sx + 0.5f) / kSS;
+                    const float fy = y0 + py + (sy + 0.5f) / kSS;
+                    const float dx = fx - kCx;
+                    const float dy = fy - kCy;
+                    /* 以弧中线为轴的局部坐标：s 向外径向分量，t 顺时针切向分量 */
+                    const float s = dx * sin_mid - dy * cos_mid;
+                    const float t = dx * cos_mid + dy * sin_mid;
+                    if (s <= 0.0f) {
+                        continue;
+                    }
+                    const float r2 = s * s + t * t;
+                    if (r2 < kR1 * kR1 || r2 > kR2 * kR2) {
+                        continue;
+                    }
+                    const float at = std::fabs(t);
+                    if (at > s * tan_h) {
+                        continue;
+                    }
+                    /* v：到径向断口直线的垂直距离；u：到内外圆弧的距离。
+                     * 圆弧与径向直线正交，拐角即 [0,ρ]² 方块减去以 (ρ,ρ) 为圆心的四分之一圆。 */
+                    const float v = s * sin_h - at * cos_h;
+                    bool ok = v >= kCorner;
+                    if (!ok) {
+                        const float r = std::sqrt(r2);
+                        const auto corner_ok = [v](float u) {
+                            if (u >= kTimerRingCorner) {
+                                return true;
+                            }
+                            const float du = u - kTimerRingCorner;
+                            const float dv = v - kTimerRingCorner;
+                            return du * du + dv * dv <= kTimerRingCorner * kTimerRingCorner;
+                        };
+                        ok = corner_ok(kR2 - r) && corner_ok(r - kR1);
+                    }
+                    if (ok) {
+                        ++cov;
+                    }
+                }
+            }
+            out[py * w + px] = static_cast<uint8_t>(cov * 255 / (kSS * kSS));
+        }
+    }
+}
+
+void BuildTimerSegMasks() {
+    if (g_timer_masks_ready) {
+        return;
+    }
+    const float pitch = 2.0f * kTimerSegPi / kTimerSegCount;
+    const float half = kTimerSegSpanDeg * 0.5f * kTimerSegPi / 180.0f;
+    const float cx = kTimerRingPx * 0.5f;
+    const float cy = kTimerRingPx * 0.5f;
+    const float r1 = kTimerRingOuterR - kTimerRingThick;
+    const float r2 = kTimerRingOuterR;
+    for (int i = 0; i < kTimerSegCount; ++i) {
+        const float mid = (i + 0.5f) * pitch;
+        float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
+        for (int k = 0; k <= 32; ++k) {
+            const float a = mid - half + (2.0f * half) * k / 32.0f;
+            for (int ri = 0; ri < 2; ++ri) {
+                const float r = ri == 0 ? r1 : r2;
+                const float px = cx + r * std::sin(a);
+                const float py = cy - r * std::cos(a);
+                minx = std::min(minx, px);
+                maxx = std::max(maxx, px);
+                miny = std::min(miny, py);
+                maxy = std::max(maxy, py);
+            }
+        }
+        const int x0 = std::max(0, static_cast<int>(std::floor(minx)) - 1);
+        const int y0 = std::max(0, static_cast<int>(std::floor(miny)) - 1);
+        const int x1 = std::min(static_cast<int>(kTimerRingPx) - 1,
+                                static_cast<int>(std::ceil(maxx)) + 1);
+        const int y1 = std::min(static_cast<int>(kTimerRingPx) - 1,
+                                static_cast<int>(std::ceil(maxy)) + 1);
+        const int w = x1 - x0 + 1;
+        const int h = y1 - y0 + 1;
+        uint8_t* buf = AllocTimerMaskBuf(static_cast<size_t>(w) * h);
+        uint8_t* dyn = AllocTimerMaskBuf(static_cast<size_t>(w) * h);
+        if (buf == nullptr || dyn == nullptr) {
+            continue;
+        }
+        RasterTimerSegMask(buf, x0, y0, w, h, mid, half);
+        InitTimerMaskDsc(g_timer_masks[i], x0, y0, w, h, buf);
+        InitTimerMaskDsc(g_timer_dyn_masks[i], x0, y0, w, h, dyn);
+    }
+    g_timer_masks_ready = true;
+}
+
 lv_obj_t* g_timer_digits = nullptr;
 lv_obj_t* g_timer_state_pill = nullptr;
 lv_obj_t* g_timer_state = nullptr;
 lv_obj_t* g_timer_task = nullptr;
-lv_obj_t* g_timer_duration = nullptr;
 lv_obj_t* g_timer_toggle = nullptr;
 lv_obj_t* g_timer_reset_label = nullptr;
+lv_obj_t* g_timer_presets = nullptr;
 lv_obj_t* g_preset_cards[kPresetCount] = {};
 lv_obj_t* g_preset_labels[kPresetCount] = {};
 int g_timer_last_sec = -1;
@@ -1872,7 +2625,11 @@ void TimerRender() {
         SetLabelIfChanged(g_timer_task, task.c_str());
     }
     SetLabelIfChanged(g_timer_digits, TimerApp::Format(display_sec).c_str());
-    SetLabelIfChanged(g_timer_duration, TimerApp::Format(timer.total_seconds).c_str());
+    if (g_timer_digits != nullptr && lv_obj_is_valid(g_timer_digits)) {
+        const bool alarm = timer.finished || timer.reminding;
+        lv_obj_set_style_text_color(g_timer_digits,
+                                    alarm ? ui_theme::Danger() : ui_theme::TextPrimary(), 0);
+    }
 
     if (g_timer_state != nullptr && lv_obj_is_valid(g_timer_state)) {
         std::string state = "准备就绪";
@@ -1907,13 +2664,74 @@ void TimerRender() {
             lv_obj_set_style_border_color(g_timer_state_pill, pill_border, 0);
         }
     }
-    if (g_timer_arc != nullptr && lv_obj_is_valid(g_timer_arc)) {
-        const int pct = timer.total_seconds > 0 ? (display_sec * 100) / timer.total_seconds : 0;
-        lv_arc_set_value(g_timer_arc, pct);
-        const lv_color_t arc_col = timer.reminding ? ui_theme::Danger()
-                                                   : (timer.running ? ui_theme::AccentForestDeep()
-                                                                    : ui_theme::AccentForest());
-        lv_obj_set_style_arc_color(g_timer_arc, arc_col, LV_PART_INDICATOR);
+    /* 20 段圆环：按剩余比例连续收缩。剩余弧从 12 点顺时针铺开，
+     * 末尾段按剩余角度局部重栅格化为部分弧实现逐秒缩短；
+     * 已走完的段隐藏亮层，完全透明直接露出背景。 */
+    constexpr float kPitchDeg = 360.0f / static_cast<float>(kTimerSegCount);
+    constexpr float kHalfGapDeg = (kPitchDeg - kTimerSegSpanDeg) * 0.5f;
+    const float remain_deg =
+        (timer.total_seconds > 0 && display_sec > 0)
+            ? 360.0f * static_cast<float>(display_sec) / static_cast<float>(timer.total_seconds)
+            : 0.0f;
+    for (int i = 0; i < kTimerSegCount; ++i) {
+        lv_obj_t* seg = g_timer_segs[i];
+        if (seg == nullptr || !lv_obj_is_valid(seg)) {
+            continue;
+        }
+        const float seg_start = i * kPitchDeg + kHalfGapDeg;
+        const float seg_end = (i + 1) * kPitchDeg - kHalfGapDeg;
+        int state = 0;
+        int q = 0;
+        if (remain_deg >= seg_end) {
+            state = 1;
+        } else if (remain_deg > seg_start) {
+            q = static_cast<int>((remain_deg - seg_start) * 100.0f + 0.5f); /* 0.01° 量化 */
+            if (q > 0) {
+                state = 2;
+            }
+        }
+        if (state == g_timer_seg_state[i] && (state != 2 || q == g_timer_seg_q[i])) {
+            continue;
+        }
+        if (state == 0) {
+            g_timer_seg_state[i] = 0;
+            g_timer_seg_q[i] = 0;
+            lv_obj_add_flag(seg, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        if (state == 1) {
+            g_timer_seg_state[i] = 1;
+            g_timer_seg_q[i] = 0;
+            lv_image_set_src(seg, &g_timer_masks[i].dsc);
+            lv_obj_remove_flag(seg, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        /* state == 2：当前段只保留前 q*0.01° 的弧，栅格化到动态蒙版 */
+        TimerSegMask& dyn = g_timer_dyn_masks[i];
+        if (dyn.data == nullptr) {
+            /* 动态蒙版不可用时退化为整段亮 */
+            if (g_timer_seg_state[i] != 1) {
+                g_timer_seg_state[i] = 1;
+                g_timer_seg_q[i] = 0;
+                lv_image_set_src(seg, &g_timer_masks[i].dsc);
+                lv_obj_remove_flag(seg, LV_OBJ_FLAG_HIDDEN);
+            }
+            continue;
+        }
+        const bool was_partial = g_timer_seg_state[i] == 2;
+        g_timer_seg_state[i] = 2;
+        g_timer_seg_q[i] = q;
+        const float deg2rad = kTimerSegPi / 180.0f;
+        const float a = seg_start * deg2rad;
+        const float b = (seg_start + q * 0.01f) * deg2rad;
+        RasterTimerSegMask(dyn.data, dyn.x, dyn.y, dyn.w, dyn.h, (a + b) * 0.5f, (b - a) * 0.5f);
+        if (was_partial) {
+            /* A8 变量图直接引用 RAM 缓冲，就地重绘即可生效 */
+            lv_obj_invalidate(seg);
+        } else {
+            lv_image_set_src(seg, &dyn.dsc);
+            lv_obj_remove_flag(seg, LV_OBJ_FLAG_HIDDEN);
+        }
     }
     if (g_timer_toggle != nullptr && lv_obj_is_valid(g_timer_toggle)) {
         const char* label = "开始";
@@ -1928,6 +2746,20 @@ void TimerRender() {
         SetLabelIfChanged(g_timer_toggle, label);
     }
     SetLabelIfChanged(g_timer_reset_label, timer.reminding ? "停止提醒" : "重置");
+
+    /* 运行态收起预设胶囊，让圆环完整露出；待机/暂停态恢复 */
+    auto set_hidden = [](lv_obj_t* o, bool hidden) {
+        if (o == nullptr || !lv_obj_is_valid(o)) {
+            return;
+        }
+        if (hidden) {
+            lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+        }
+    };
+    set_hidden(g_timer_presets, timer.running);
+    /* 运行态仅隐藏预设胶囊，不重排任务名/大数字/状态胶囊，保持与待机态相同的垂直位置。 */
 
     for (int i = 0; i < kPresetCount; ++i) {
         lv_obj_t* card = g_preset_cards[i];
@@ -1991,102 +2823,104 @@ void TimerStep(int delta) {
     TimerRender();
 }
 
-void OnTimerPlus(lv_event_t*) { TimerStep(60); }
-void OnTimerMinus(lv_event_t*) { TimerStep(-60); }
+/* 计时器页手势：上滑 +1 分钟、下滑 -1 分钟（替代原 -1分/+1分 按钮）；
+ * 左右滑动不处理，继续交给 UiManager 的全局手势（右滑返回）。 */
+void OnTimerGesture(lv_event_t*) {
+    const lv_indev_t* indev = lv_indev_get_act();
+    if (indev == nullptr) {
+        return;
+    }
+    const lv_dir_t dir = lv_indev_get_gesture_dir(indev);
+    if (dir != LV_DIR_TOP && dir != LV_DIR_BOTTOM) {
+        return;
+    }
+    TimerApp& timer = TimerApp::GetInstance();
+    if (timer.Get().running) {
+        /* 倒计时运行中不通过手势改时长，避免误触中断计时 */
+        return;
+    }
+    TimerStep(dir == LV_DIR_TOP ? 60 : -60);
+    ESP_LOGI(kTag, "Timer gesture: swipe %s -> %d min", dir == LV_DIR_TOP ? "up" : "down",
+             TimerApp::GetInstance().Get().total_seconds / 60);
+}
 
 void CreateTimerPage(lv_obj_t* parent) {
     AddBackground(parent);
+
+    /* 手势注册在页面容器上：上下滑动调节 ±1 分钟，左右滑动仍由全局手势处理 */
+    lv_obj_add_event_cb(parent, OnTimerGesture, LV_EVENT_GESTURE, nullptr);
+
+    /* 四色分段倒计时圆环：376×376 居中，4 色 × 5 段 = 20 段，顶部到标题上沿 y=52。
+     * 每段为沿圆周弧度的圆角弧形（段厚 24px、拐角半径 3px、缝隙约 4.7px），以 A8 蒙版贴图绘制。 */
+    constexpr int kRingSize = 376;
+    constexpr int kRingPad = (ui_theme::kScreenW - kRingSize) / 2;
+
+    lv_obj_t* ring = lv_obj_create(parent);
+    Reset(ring);
+    lv_obj_set_size(ring, kRingSize, kRingSize);
+    lv_obj_set_pos(ring, kRingPad, kRingPad);
+
+    BuildTimerSegMasks();
+    for (int i = 0; i < kTimerSegCount; ++i) {
+        const TimerSegMask& m = g_timer_masks[i];
+        if (m.data == nullptr) {
+            continue;
+        }
+        const lv_color_t color = lv_color_hex(kTimerSegColors[i / kTimerSegPerColor]);
+
+        /* 亮色填充层：整段亮，或由动态蒙版裁出的剩余部分弧；走完的段隐藏后完全透出背景 */
+        lv_obj_t* seg = lv_image_create(ring);
+        lv_image_set_src(seg, &m.dsc);
+        lv_obj_set_pos(seg, m.x, m.y);
+        lv_obj_set_style_image_recolor(seg, color, 0);
+        lv_obj_set_style_image_recolor_opa(seg, LV_OPA_COVER, 0);
+        lv_obj_set_style_image_opa(seg, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(seg, LV_OBJ_FLAG_CLICKABLE);
+        g_timer_segs[i] = seg;
+        g_timer_seg_state[i] = 1;
+        g_timer_seg_q[i] = 0;
+    }
+
     CreateStatusBar(parent);
-    CreateHeader(parent, "计时器");
+    CreateHeader(parent, nullptr);
 
-    /* 纯白票据主卡（y=90..346，上半部倒计时圆环 + 虚线缺口 + 下半部设定时长存根） */
-    constexpr int kCardX = ui_theme::kPagePadX;
-    constexpr int kCardY = 90;
-    constexpr int kCardW = ui_theme::kScreenW - ui_theme::kPagePadX * 2;
-    constexpr int kCardH = 256;
-    constexpr int kDivY = 198;
-
-    lv_obj_t* ticket = MakeCard(parent, kCardW, kCardH, ui_theme::kRadiusHero);
-    lv_obj_set_pos(ticket, kCardX, kCardY);
-
-    lv_obj_t* arc = lv_arc_create(ticket);
-    lv_obj_set_size(arc, 174, 174);
-    lv_obj_align(arc, LV_ALIGN_TOP_MID, 0, 12);
-    lv_obj_set_style_bg_opa(arc, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_border_width(arc, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(arc, 0, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(arc, 10, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(arc, ui_theme::BgCardInset(), LV_PART_MAIN);
-    lv_obj_set_style_arc_rounded(arc, true, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(arc, 10, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(arc, ui_theme::AccentForest(), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_rounded(arc, true, LV_PART_INDICATOR);
-    lv_obj_remove_style(arc, nullptr, LV_PART_KNOB);
-    lv_obj_remove_flag(arc, LV_OBJ_FLAG_CLICKABLE);
-    lv_arc_set_bg_angles(arc, 0, 360);
-    lv_arc_set_rotation(arc, 270);
-    lv_arc_set_range(arc, 0, 100);
-    lv_arc_set_value(arc, 100);
-    g_timer_arc = arc;
-
-    g_timer_task = MakeText(arc, "倒计时", ui_theme::TextSecondary(), TextSize::kSmall, true);
-    lv_obj_set_width(g_timer_task, 124);
+    /* 环内信息：任务名 / 大数字 / 状态胶囊 */
+    g_timer_task = MakeText(ring, "倒计时", ui_theme::TextSecondary(), TextSize::kSmall, true);
+    lv_obj_set_width(g_timer_task, 200);
     lv_obj_set_style_text_align(g_timer_task, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(g_timer_task, LV_LABEL_LONG_DOT);
-    lv_obj_align(g_timer_task, LV_ALIGN_CENTER, 0, -48);
+    lv_obj_align(g_timer_task, LV_ALIGN_CENTER, 0, -122);
 
-    g_timer_digits = MakeDigits(arc, "05:00", ui_theme::TextPrimary(), 48);
-    lv_obj_align(g_timer_digits, LV_ALIGN_CENTER, 0, -4);
+    /* 缩放锚点取中心 (50,50)：真机按 Montserrat 48 缩放绘制，左锚点会让文字整体右偏 */
+    g_timer_digits = MakeDigits(ring, "05:00", ui_theme::TextPrimary(), 72, 50, 50);
+    lv_obj_align(g_timer_digits, LV_ALIGN_CENTER, 0, -64);
 
     g_timer_state_pill =
-        MakeRect(arc, LV_SIZE_CONTENT, 24, ui_theme::BgCardInset(), ui_theme::kRadiusPill);
+        MakeRect(ring, LV_SIZE_CONTENT, 24, ui_theme::BgCardInset(), ui_theme::kRadiusPill);
     lv_obj_set_style_border_width(g_timer_state_pill, ui_theme::kBorderW, 0);
     lv_obj_set_style_border_color(g_timer_state_pill, ui_theme::BorderCard(), 0);
     lv_obj_set_style_border_opa(g_timer_state_pill, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_hor(g_timer_state_pill, 10, 0);
+    lv_obj_set_style_pad_hor(g_timer_state_pill, 12, 0);
     lv_obj_set_style_pad_ver(g_timer_state_pill, 2, 0);
-    lv_obj_align(g_timer_state_pill, LV_ALIGN_CENTER, 0, 40);
+    lv_obj_align(g_timer_state_pill, LV_ALIGN_CENTER, 0, -10);
 
     g_timer_state =
         MakeText(g_timer_state_pill, "准备就绪", ui_theme::TextSecondary(), TextSize::kSmall, true);
-    lv_obj_set_style_max_width(g_timer_state, 124, 0);
+    lv_obj_set_style_max_width(g_timer_state, 170, 0);
     lv_label_set_long_mode(g_timer_state, LV_LABEL_LONG_DOT);
-    lv_obj_center(g_timer_state);
+    CenterTextOptically(g_timer_state);
 
-    static const lv_point_precise_t kTimerDivPts[2] = {{14, 0}, {kCardW - 14, 0}};
-    AddTicketDivider(ticket, parent, kCardX, kCardY, kCardW, kDivY,
-                     ui_theme::NotchAtY(kCardY + kDivY), kTimerDivPts);
-
-    /* 下半部票据存根：设定时长 + 微调步进器 */
-    lv_obj_t* stub_lbl =
-        MakeText(ticket, "设定时长", ui_theme::TextSecondary(), TextSize::kSmall, true);
-    lv_obj_set_pos(stub_lbl, 18, 218);
-
-    auto make_stub_btn = [ticket](const char* text, lv_event_cb_t cb) {
-        lv_obj_t* b = MakeRect(ticket, 62, 34, ui_theme::BgCardInset(), 10);
-        lv_obj_set_style_border_width(b, ui_theme::kBorderW, 0);
-        lv_obj_set_style_border_color(b, ui_theme::BorderCard(), 0);
-        lv_obj_set_style_border_opa(b, LV_OPA_COVER, 0);
-        EnableClick(b, cb, nullptr);
-        lv_obj_t* l = MakeText(b, text, ui_theme::TextPrimary(), TextSize::kSmall, true);
-        lv_obj_center(l);
-        return b;
-    };
-    lv_obj_t* minus = make_stub_btn("-1分", OnTimerMinus);
-    lv_obj_set_pos(minus, 218, 210);
-
-    g_timer_duration = MakeDigits(ticket, "05:00", ui_theme::TextPrimary(), 28);
-    lv_obj_set_width(g_timer_duration, 86);
-    lv_obj_set_style_text_align(g_timer_duration, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_pos(g_timer_duration, 282, 212);
-
-    lv_obj_t* plus = make_stub_btn("+1分", OnTimerPlus);
-    lv_obj_set_pos(plus, 368, 210);
-
-    /* 预设时长：4 列齐宽（18..462） */
+    /* 预设时长：环内底部一排 4 个胶囊（待机/暂停态显示，运行态自动收起） */
+    g_timer_presets = lv_obj_create(ring);
+    Reset(g_timer_presets);
+    lv_obj_set_size(g_timer_presets, 300, 36);
+    lv_obj_align(g_timer_presets, LV_ALIGN_CENTER, 0, 38);
     for (int i = 0; i < kPresetCount; ++i) {
-        lv_obj_t* card = MakeCard(parent, 105, 38, ui_theme::kRadiusControl);
-        lv_obj_set_pos(card, ui_theme::kPagePadX + i * 113, 356);
+        lv_obj_t* card = MakeRect(g_timer_presets, 70, 32, ui_theme::BgCard(), ui_theme::kRadiusPill);
+        lv_obj_set_style_border_width(card, ui_theme::kBorderW, 0);
+        lv_obj_set_style_border_color(card, ui_theme::BorderCard(), 0);
+        lv_obj_set_style_border_opa(card, LV_OPA_COVER, 0);
+        lv_obj_set_pos(card, 2 + i * 75, 2);
         EnableClick(card, OnTimerPreset,
                     reinterpret_cast<void*>(static_cast<intptr_t>(kPresetSec[i])));
         g_preset_cards[i] = card;
@@ -2095,15 +2929,15 @@ void CreateTimerPage(lv_obj_t* parent) {
         lv_obj_center(g_preset_labels[i]);
     }
 
-    /* 底部主/次操作按钮：左右内缩 36px 避开底部物理圆角 */
-    lv_obj_t* start = MakePrimaryButton(parent, 198, 44, "开始", OnTimerStartPause, nullptr,
-                                        ui_theme::kRadiusInset);
-    lv_obj_set_pos(start, 36, 406);
+    /* 环内底部主/次操作按钮：开始 + 重置，两者同尺寸 108×42、居中对称、间距 8px */
+    lv_obj_t* start = MakePrimaryButton(ring, 108, 42, "开始", OnTimerStartPause, nullptr,
+                                        ui_theme::kRadiusPill);
+    lv_obj_align(start, LV_ALIGN_CENTER, -58, 90);
     g_timer_toggle = lv_obj_get_child(start, 0);
 
     lv_obj_t* reset =
-        MakeGhostButton(parent, 198, 44, "重置", OnTimerReset, nullptr, ui_theme::kRadiusInset);
-    lv_obj_set_pos(reset, 246, 406);
+        MakeGhostButton(ring, 108, 42, "重置", OnTimerReset, nullptr, ui_theme::kRadiusPill);
+    lv_obj_align(reset, LV_ALIGN_CENTER, 58, 90);
     g_timer_reset_label = lv_obj_get_child(reset, 0);
 
     g_timer_seen_rev = 0xFFFFFFFFu;
@@ -2645,7 +3479,7 @@ void WeatherRender() {
     SetLabelIfChanged(g_home_weather_city, data.valid ? data.city.c_str() : weather.City().c_str());
     SetLabelIfChanged(g_home_weather_temp, temp_text);
     SetLabelIfChanged(g_home_weather_desc, desc_text.c_str());
-    SetWeatherGlyph(g_home_weather_icon, icon_code, 24);
+    SetWeatherGlyph(g_home_weather_icon, icon_code, kHomeWeatherIconPx);
 }
 
 void WeatherSheetHide() {
@@ -4025,7 +4859,7 @@ void RefreshSettingsLive() {
     if (g_settings_about_sub != nullptr && lv_obj_is_valid(g_settings_about_sub)) {
 #ifdef ESP_PLATFORM
         char buf[64];
-        std::snprintf(buf, sizeof(buf), "v2.6.0 · RAM %uK / PSRAM %uK",
+        std::snprintf(buf, sizeof(buf), "v2.6.0 · RAM %uK/PSRAM %uK",
                       static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
                       static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
         SetLabelIfChanged(g_settings_about_sub, buf);
@@ -4034,6 +4868,36 @@ void RefreshSettingsLive() {
 #endif
     }
     SyncVolumeLabels();
+}
+
+/* 设置页内容字号：与页头“设置”标题一致（32px）。真机以 30px 全量字库为基准等比缩放，
+ * pivot_x_pct 为水平缩放锚点（0 左对齐、50 居中、100 右对齐），避免缩放后左右偏移。 */
+constexpr int kSettingsTextPx = 32;
+/* 32px 大字行盒上下留白不对称（字面墨迹在行盒中偏上），按行盒中心对齐会让字看起来偏上、
+ * 底部边距偏大。这里额外下移，使墨迹视觉中心落在条目正中：
+ * 真机 Noto 30px 放大到 32px 后墨迹中心比行盒中心高约 4.8px（+5px）；
+ * 模拟器实测墨迹中心比行盒中心高约 3.5px（+4px）。 */
+#ifdef ESP_PLATFORM
+constexpr int kSettingsTextDy = 5;
+#else
+constexpr int kSettingsTextDy = 4;
+#endif
+/* 条目内小字（状态/版本信息）底部与大字的底部对齐：在“小字行盒底对齐大字行盒底”基础上
+ * 上移的像素数，抵消两种字号行盒下沉留白差异，使墨迹底边一致。
+ * 真机大字用 Noto 30px 字库放大到 32px：汉字墨迹底边距行盒底约 12.3px；
+ * 16px 小字汉字墨迹底边距行盒底约 7px，需再上移 6px 才与大字底边齐平；
+ * 版本串以数字/字母为主（墨迹底边更高），按 -4px 对齐。
+ * 模拟器使用 Windows 字体，字面下探与真机不同：-4px 实测大小字底边一致。 */
+#ifdef ESP_PLATFORM
+constexpr int kSettingsSubBottomDy = -6;
+constexpr int kSettingsAboutSubBottomDy = -4;
+#else
+constexpr int kSettingsSubBottomDy = -4;
+constexpr int kSettingsAboutSubBottomDy = -4;
+#endif
+lv_obj_t* MakeSettingsText(lv_obj_t* parent, const char* text, lv_color_t color,
+                           int pivot_x_pct) {
+    return MakeHomeTextPx(parent, text, color, kSettingsTextPx, pivot_x_pct, 50);
 }
 
 void CreateSettingsPage(lv_obj_t* parent) {
@@ -4063,10 +4927,11 @@ void CreateSettingsPage(lv_obj_t* parent) {
     constexpr int row_h = 62;
     constexpr int gap = 8;
 
+    /* 每条前面的图标随 32px 文字同步放大：48×48 图标盒 + 30px 原生矢量图标 */
     auto make_icon_box = [](lv_obj_t* row, const char* sym, lv_color_t bg, lv_color_t fg) {
-        lv_obj_t* box = MakeRect(row, 38, 38, bg, ui_theme::kRadiusControl);
-        lv_obj_align(box, LV_ALIGN_LEFT_MID, 12, 0);
-        lv_obj_t* ic = MakeIcon20(box, sym, fg);
+        lv_obj_t* box = MakeRect(row, 48, 48, bg, ui_theme::kRadiusInset);
+        lv_obj_align(box, LV_ALIGN_LEFT_MID, 10, 0);
+        lv_obj_t* ic = MakeIcon(box, sym, fg);
         lv_obj_center(ic);
     };
 
@@ -4076,37 +4941,49 @@ void CreateSettingsPage(lv_obj_t* parent) {
     y += row_h + gap;
     EnableClick(theme_row, OnThemeModalOpen, nullptr);
     lv_obj_t* theme_box =
-        MakeRect(theme_row, 38, 38, ui_theme::AccentSoft(), ui_theme::kRadiusControl);
-    lv_obj_align(theme_box, LV_ALIGN_LEFT_MID, 12, 0);
-    lv_obj_t* theme_dot = MakeRect(theme_box, 18, 18, ui_theme::Accent(), LV_RADIUS_CIRCLE);
+        MakeRect(theme_row, 48, 48, ui_theme::AccentSoft(), ui_theme::kRadiusInset);
+    lv_obj_align(theme_box, LV_ALIGN_LEFT_MID, 10, 0);
+    lv_obj_t* theme_dot = MakeRect(theme_box, 24, 24, ui_theme::Accent(), LV_RADIUS_CIRCLE);
     lv_obj_set_style_border_width(theme_dot, 2, 0);
     lv_obj_set_style_border_color(theme_dot, ui_theme::TextInverse(), 0);
     lv_obj_set_style_border_opa(theme_dot, LV_OPA_COVER, 0);
     lv_obj_center(theme_dot);
 
-    lv_obj_t* th_t =
-        MakeText(theme_row, "界面主题", ui_theme::TextPrimary(), TextSize::kBody, false);
-    lv_obj_align(th_t, LV_ALIGN_LEFT_MID, 60, 0);
-    lv_obj_t* th_val =
-        MakeText(theme_row, ui_theme::CurrentName(), ui_theme::Accent(), TextSize::kBody, false);
-    lv_obj_align(th_val, LV_ALIGN_RIGHT_MID, -40, 0);
+    lv_obj_t* th_t = MakeSettingsText(theme_row, "界面主题", ui_theme::TextPrimary(), 0);
+    lv_obj_align(th_t, LV_ALIGN_LEFT_MID, 66, kSettingsTextDy);
+    lv_obj_t* th_val = MakeSettingsText(theme_row, ui_theme::CurrentName(), ui_theme::Accent(), 100);
+    lv_obj_align(th_val, LV_ALIGN_RIGHT_MID, -40, kSettingsTextDy);
     lv_obj_t* th_a =
         MakeIcon20(theme_row, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT, ui_theme::TextSecondary());
     lv_obj_align(th_a, LV_ALIGN_RIGHT_MID, -12, 0);
 
-    /* 1. Wi-Fi */
+    /* 1. Wi-Fi：状态文字缩小到 16px 并紧跟在“Wi-Fi 网络”后面，整行与图标垂直居中 */
     lv_obj_t* wifi_row = MakeCard(list, kCardW, row_h, ui_theme::kRadiusCard);
     lv_obj_set_pos(wifi_row, 0, y);
     y += row_h + gap;
     make_icon_box(wifi_row, MATERIAL_SYMBOLS_WIFI, ui_theme::TileSageBg(), ui_theme::TileSageFg());
-    lv_obj_t* wt =
-        MakeText(wifi_row, "Wi-Fi 网络", ui_theme::TextPrimary(), TextSize::kBody, false);
-    lv_obj_align(wt, LV_ALIGN_TOP_LEFT, 60, 10);
-    g_settings_wifi_sub =
-        MakeText(wifi_row, "检查中…", ui_theme::TextSecondary(), TextSize::kSmall, false);
-    lv_obj_set_width(g_settings_wifi_sub, 290);
+    lv_obj_t* wt = MakeSettingsText(wifi_row, "Wi-Fi 网络", ui_theme::TextPrimary(), 0);
+    lv_obj_align(wt, LV_ALIGN_LEFT_MID, 66, kSettingsTextDy);
+    g_settings_wifi_sub = MakeText(wifi_row, "检查中…", ui_theme::TextSecondary(),
+                                   TextSize::kBody, false);
     lv_label_set_long_mode(g_settings_wifi_sub, LV_LABEL_LONG_DOT);
-    lv_obj_align(g_settings_wifi_sub, LV_ALIGN_BOTTOM_LEFT, 60, -10);
+    {
+        /* 标题用 30px 字库缩放渲染，布局宽度仍是基准宽度：按 32px 视觉右缘补足偏移 */
+        lv_point_t tsz{0, 0};
+        lv_text_get_size(&tsz, "Wi-Fi 网络",
+                         lv_obj_get_style_text_font(wt, LV_PART_MAIN), 0, 0, 480,
+                         LV_TEXT_FLAG_NONE);
+#ifdef ESP_PLATFORM
+        const int grow = tsz.x * (kSettingsTextPx - 30) / 30;
+#else
+        const int grow = 0;
+#endif
+        const int sub_x = 66 + tsz.x + grow + 8;
+        lv_obj_set_width(g_settings_wifi_sub, 444 - 14 - 48 - 8 - sub_x); /* 右侧给开关留位 */
+        /* 小字写在大字右侧，且小字底部与大字的底部对齐 */
+        lv_obj_align_to(g_settings_wifi_sub, wt, LV_ALIGN_OUT_RIGHT_BOTTOM, grow + 8,
+                        kSettingsSubBottomDy);
+    }
 #ifdef ESP_PLATFORM
     Settings ui_settings("ui", false);
     const bool wifi_enabled = ui_settings.GetBool("wifi_enabled", true);
@@ -4123,10 +5000,10 @@ void CreateSettingsPage(lv_obj_t* parent) {
     EnableClick(vol_row, OnOpenVolume, nullptr);
     make_icon_box(vol_row, MATERIAL_SYMBOLS_VOLUME_UP, ui_theme::TileMintBg(),
                   ui_theme::TileMintFg());
-    lv_obj_t* vt = MakeText(vol_row, "音量调节", ui_theme::TextPrimary(), TextSize::kBody, false);
-    lv_obj_align(vt, LV_ALIGN_LEFT_MID, 60, 0);
-    g_settings_vol_val = MakeText(vol_row, "60%", ui_theme::AccentForest(), TextSize::kBody, false);
-    lv_obj_align(g_settings_vol_val, LV_ALIGN_RIGHT_MID, -40, 0);
+    lv_obj_t* vt = MakeSettingsText(vol_row, "音量调节", ui_theme::TextPrimary(), 0);
+    lv_obj_align(vt, LV_ALIGN_LEFT_MID, 66, kSettingsTextDy);
+    g_settings_vol_val = MakeSettingsText(vol_row, "60%", ui_theme::AccentForest(), 100);
+    lv_obj_align(g_settings_vol_val, LV_ALIGN_RIGHT_MID, -40, kSettingsTextDy);
     lv_obj_t* va =
         MakeIcon20(vol_row, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT, ui_theme::TextSecondary());
     lv_obj_align(va, LV_ALIGN_RIGHT_MID, -12, 0);
@@ -4138,13 +5015,12 @@ void CreateSettingsPage(lv_obj_t* parent) {
     EnableClick(bright_row, OnBrightnessCycle, nullptr);
     make_icon_box(bright_row, MATERIAL_SYMBOLS_BRIGHTNESS_6, ui_theme::TileButterBg(),
                   ui_theme::TileButterFg());
-    lv_obj_t* bt =
-        MakeText(bright_row, "屏幕亮度", ui_theme::TextPrimary(), TextSize::kBody, false);
-    lv_obj_align(bt, LV_ALIGN_LEFT_MID, 60, 0);
+    lv_obj_t* bt = MakeSettingsText(bright_row, "屏幕亮度", ui_theme::TextPrimary(), 0);
+    lv_obj_align(bt, LV_ALIGN_LEFT_MID, 66, kSettingsTextDy);
     char bbuf[16];
     std::snprintf(bbuf, sizeof(bbuf), "%d%%", kBrightLevels[g_bright_level_index]);
-    g_bright_value = MakeText(bright_row, bbuf, ui_theme::AccentForest(), TextSize::kBody, false);
-    lv_obj_align(g_bright_value, LV_ALIGN_RIGHT_MID, -40, 0);
+    g_bright_value = MakeSettingsText(bright_row, bbuf, ui_theme::AccentForest(), 100);
+    lv_obj_align(g_bright_value, LV_ALIGN_RIGHT_MID, -40, kSettingsTextDy);
     lv_obj_t* ba =
         MakeIcon20(bright_row, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT, ui_theme::TextSecondary());
     lv_obj_align(ba, LV_ALIGN_RIGHT_MID, -12, 0);
@@ -4156,9 +5032,8 @@ void CreateSettingsPage(lv_obj_t* parent) {
     EnableClick(reconfig, OnWifiReconfigAsk, nullptr);
     make_icon_box(reconfig, MATERIAL_SYMBOLS_SETTINGS, ui_theme::TileApricotBg(),
                   ui_theme::TileApricotFg());
-    lv_obj_t* rt =
-        MakeText(reconfig, "重新配置 Wi-Fi", ui_theme::TextPrimary(), TextSize::kBody, false);
-    lv_obj_align(rt, LV_ALIGN_LEFT_MID, 60, 0);
+    lv_obj_t* rt = MakeSettingsText(reconfig, "重新配置 Wi-Fi", ui_theme::TextPrimary(), 0);
+    lv_obj_align(rt, LV_ALIGN_LEFT_MID, 66, kSettingsTextDy);
     lv_obj_t* ra =
         MakeIcon20(reconfig, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT, ui_theme::TextSecondary());
     lv_obj_align(ra, LV_ALIGN_RIGHT_MID, -12, 0);
@@ -4169,24 +5044,39 @@ void CreateSettingsPage(lv_obj_t* parent) {
     y += row_h + gap;
     EnableClick(all, OnNavTo, const_cast<char*>("launcher"));
     make_icon_box(all, MATERIAL_SYMBOLS_EXPLORE, ui_theme::TileMistBg(), ui_theme::TileMistFg());
-    lv_obj_t* at = MakeText(all, "全部功能", ui_theme::TextPrimary(), TextSize::kBody, false);
-    lv_obj_align(at, LV_ALIGN_LEFT_MID, 60, 0);
+    lv_obj_t* at = MakeSettingsText(all, "全部功能", ui_theme::TextPrimary(), 0);
+    lv_obj_align(at, LV_ALIGN_LEFT_MID, 66, kSettingsTextDy);
     lv_obj_t* aa =
         MakeIcon20(all, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT, ui_theme::TextSecondary());
     lv_obj_align(aa, LV_ALIGN_RIGHT_MID, -12, 0);
 
-    /* 6. 关于设备 */
+    /* 6. 关于设备：行高与其他条目一致（62px），标题字号也与其他条目一致（32px），
+     * 版本信息小字紧跟在标题后同一行，且小字底部与大字底部对齐 */
     lv_obj_t* about = MakeCard(list, kCardW, row_h, ui_theme::kRadiusCard);
     lv_obj_set_pos(about, 0, y);
     make_icon_box(about, MATERIAL_SYMBOLS_INFO, ui_theme::TileEucalyptusBg(),
                   ui_theme::TileEucalyptusFg());
-    lv_obj_t* abt = MakeText(about, "关于小智", ui_theme::TextPrimary(), TextSize::kBody, false);
-    lv_obj_align(abt, LV_ALIGN_TOP_LEFT, 60, 10);
-    g_settings_about_sub =
-        MakeText(about, "v2.6.0", ui_theme::TextSecondary(), TextSize::kSmall, false);
-    lv_obj_set_width(g_settings_about_sub, 360);
+    lv_obj_t* abt = MakeSettingsText(about, "关于小智", ui_theme::TextPrimary(), 0);
+    lv_obj_align(abt, LV_ALIGN_LEFT_MID, 66, kSettingsTextDy);
+    g_settings_about_sub = MakeText(about, "v2.6.0", ui_theme::TextSecondary(),
+                                    TextSize::kBody, false);
     lv_label_set_long_mode(g_settings_about_sub, LV_LABEL_LONG_DOT);
-    lv_obj_align(g_settings_about_sub, LV_ALIGN_BOTTOM_LEFT, 60, -10);
+    {
+        /* 标题以 30px 字库缩放渲染，按 32px 视觉右缘修正后缀小字的起点 */
+        lv_point_t tsz{0, 0};
+        lv_text_get_size(&tsz, "关于小智",
+                         lv_obj_get_style_text_font(abt, LV_PART_MAIN), 0, 0, 480,
+                         LV_TEXT_FLAG_NONE);
+#ifdef ESP_PLATFORM
+        const int grow = tsz.x * (kSettingsTextPx - 30) / 30;
+#else
+        const int grow = 0;
+#endif
+        const int sub_x = 66 + tsz.x + grow + 4;
+        lv_obj_set_width(g_settings_about_sub, 444 - 4 - sub_x);
+        lv_obj_align_to(g_settings_about_sub, abt, LV_ALIGN_OUT_RIGHT_BOTTOM, grow + 4,
+                        kSettingsAboutSubBottomDy);
+    }
 
     /* 重新配网二次确认弹层 */
     g_wifi_confirm_modal = MakeRect(parent, 480, 480, ui_theme::ModalScrim(), 0, 110);
@@ -4283,6 +5173,7 @@ void CreateSettingsPage(lv_obj_t* parent) {
     lv_obj_set_pos(th_close, 18, 340);
 
     lv_obj_add_flag(g_theme_modal, LV_OBJ_FLAG_HIDDEN);
+
     RefreshSettingsLive();
 }
 
@@ -5035,9 +5926,9 @@ void IdeaBoxRender() {
     if (g_idea_view == IdeaView::kRecommend) {
         lv_obj_t* back = MakeBackButton(g_idea_stage_root, OnBack);
         lv_obj_set_pos(back, kCardX, 46);
-        lv_obj_t* htitle = MakeText(g_idea_stage_root, "灵感盲盒", ui_theme::TextPrimary(),
-                                    TextSize::kTitle, true);
-        lv_obj_align(htitle, LV_ALIGN_TOP_MID, 0, 48);
+        lv_obj_t* htitle =
+            MakeHeaderTitle(g_idea_stage_root, "灵感盲盒", ui_theme::TextStatusBar());
+        lv_obj_align(htitle, LV_ALIGN_TOP_MID, 0, kHeaderTitleY);
 
         /* 右上角轻量筛选按钮（不强迫填写，有筛选条件时高亮提示） */
         const auto f = box.GetFilter();
@@ -5144,11 +6035,11 @@ void IdeaBoxRender() {
         lv_obj_t* back = MakeBackButton(g_idea_stage_root, OnIdeaBackToRecommend);
         lv_obj_set_pos(back, kCardX, 46);
         lv_obj_t* htitle =
-            MakeText(g_idea_stage_root, act.title, ui_theme::TextPrimary(), TextSize::kBody, true);
+            MakeHeaderTitle(g_idea_stage_root, act.title, ui_theme::TextStatusBar());
         lv_obj_set_width(htitle, 232);
         lv_label_set_long_mode(htitle, LV_LABEL_LONG_DOT);
         lv_obj_set_style_text_align(htitle, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(htitle, LV_ALIGN_TOP_MID, 0, 52);
+        lv_obj_align(htitle, LV_ALIGN_TOP_MID, 0, kHeaderTitleY);
 
         char sbuf[24];
         std::snprintf(sbuf, sizeof(sbuf), "%d / %d 步", step_idx + 1, act.step_count);
@@ -5270,9 +6161,9 @@ void IdeaBoxRender() {
     if (g_idea_view == IdeaView::kPlay) {
         lv_obj_t* back = MakeBackButton(g_idea_stage_root, OnIdeaBackToRecommend);
         lv_obj_set_pos(back, kCardX, 46);
-        lv_obj_t* htitle = MakeText(g_idea_stage_root, "小智陪我玩", ui_theme::TextPrimary(),
-                                    TextSize::kTitle, true);
-        lv_obj_align(htitle, LV_ALIGN_TOP_MID, 0, 48);
+        lv_obj_t* htitle =
+            MakeHeaderTitle(g_idea_stage_root, "小智陪我玩", ui_theme::TextStatusBar());
+        lv_obj_align(htitle, LV_ALIGN_TOP_MID, 0, kHeaderTitleY);
 
         g_idea_play_state_pill =
             MakeRect(g_idea_stage_root, 74, 30, ui_theme::AccentSoft(), LV_RADIUS_CIRCLE);
@@ -5362,8 +6253,8 @@ void IdeaBoxRender() {
     lv_obj_t* back = MakeBackButton(g_idea_stage_root, OnIdeaBackToRecommend);
     lv_obj_set_pos(back, kCardX, 46);
     lv_obj_t* htitle =
-        MakeText(g_idea_stage_root, "挑战完成", ui_theme::TextPrimary(), TextSize::kTitle, true);
-    lv_obj_align(htitle, LV_ALIGN_TOP_MID, 0, 48);
+        MakeHeaderTitle(g_idea_stage_root, "挑战完成", ui_theme::TextStatusBar());
+    lv_obj_align(htitle, LV_ALIGN_TOP_MID, 0, kHeaderTitleY);
 
     char tbuf[28];
     std::snprintf(tbuf, sizeof(tbuf), "今日 %d 次", stats.today_completed);
@@ -5936,6 +6827,12 @@ void OnQuietSave(lv_event_t*) {
     RoutineRender();
 }
 
+void OnSchoolToggleEnabled(lv_event_t*) {
+    const auto sp = routine::RoutineApp::GetInstance().GetSchoolPlan();
+    routine::RoutineApp::GetInstance().SetSchoolEnabled(!sp.enabled);
+    ScheduleRoutineRender();
+}
+
 void OnSchoolToggleWeekend(lv_event_t*) {
     const auto sp = routine::RoutineApp::GetInstance().GetSchoolPlan();
     if (sp.auto_pause_weekend && sp.weekday_mask == routine::kMaskWeekday) {
@@ -6180,34 +7077,43 @@ void RoutineRender() {
         const int done = app.SchoolDoneCount();
         const int active_idx = app.ActiveSchoolStepIndex();
 
-        lv_obj_t* sum = MakeCard(g_routine_content, kW, 70, ui_theme::kRadiusCard);
+        lv_obj_t* sum = MakeCard(g_routine_content, kW, 86, ui_theme::kRadiusCard);
         lv_obj_set_pos(sum, 0, y);
         char pbuf[48];
         std::snprintf(pbuf, sizeof(pbuf), "今日上学准备：%d / %u 步", done,
                       static_cast<unsigned>(sp.steps.size()));
-        lv_obj_t* pl = MakeText(sum, pbuf, ui_theme::TextPrimary(), TextSize::kBody, false);
+        lv_obj_t* pl = MakeText(sum, pbuf,
+                                sp.enabled ? ui_theme::TextPrimary() : ui_theme::TextMuted(),
+                                TextSize::kBody, false);
         lv_obj_set_width(pl, 322);
         lv_label_set_long_mode(pl, LV_LABEL_LONG_DOT);
         lv_obj_align(pl, LV_ALIGN_TOP_LEFT, 14, 10);
 
+        /* 上学准备总开关：关闭后上学准备步骤不再触发提醒。 */
+        lv_obj_t* ssw = MakeSwitch(sum, sp.enabled, OnSchoolToggleEnabled);
+        lv_obj_align(ssw, LV_ALIGN_TOP_RIGHT, -12, 10);
+        lv_obj_clear_flag(ssw, LV_OBJ_FLAG_EVENT_BUBBLE);
+
         std::string rule = routine::RoutineApp::RepeatText(sp.weekday_mask) +
                            (sp.auto_pause_weekend ? " · 周末自动暂停" : " · 每天生效");
-        if (!app.IsSchoolActiveToday()) {
+        if (!sp.enabled) {
+            rule += "（已关闭）";
+        } else if (!app.IsSchoolActiveToday()) {
             rule += "（今日暂停）";
         }
         lv_obj_t* rl =
             MakeText(sum, rule.c_str(), ui_theme::TextSecondary(), TextSize::kSmall, false);
         lv_obj_set_width(rl, 322);
         lv_label_set_long_mode(rl, LV_LABEL_LONG_DOT);
-        lv_obj_align(rl, LV_ALIGN_TOP_LEFT, 14, 38);
+        lv_obj_align(rl, LV_ALIGN_TOP_LEFT, 14, 44);
 
         lv_obj_t* rbtn = MakeRect(sum, 84, 30, ui_theme::AccentSoft(), LV_RADIUS_CIRCLE);
         ui_theme::ApplyPaperStamp(rbtn, ui_theme::AccentSoft(), ui_theme::AccentBorder());
-        lv_obj_align(rbtn, LV_ALIGN_RIGHT_MID, -12, 0);
+        lv_obj_align(rbtn, LV_ALIGN_BOTTOM_RIGHT, -12, -10);
         EnableClick(rbtn, OnSchoolToggleWeekend, nullptr);
         lv_obj_t* rbl = MakeText(rbtn, "切换星期", ui_theme::Accent(), TextSize::kSmall, true);
         lv_obj_center(rbl);
-        y += 78;
+        y += 94;
 
         for (size_t i = 0; i < sp.steps.size(); ++i) {
             const auto& st = sp.steps[i];
@@ -6362,7 +7268,7 @@ void CreateRoutinePage(lv_obj_t* parent) {
         lv_obj_set_style_border_width(tb, 1, 0);
         lv_obj_set_style_border_color(tb, ui_theme::BorderCard(), 0);
         lv_obj_set_style_border_opa(tb, LV_OPA_COVER, 0);
-        lv_obj_set_pos(tb, kCardX + i * (tw + 9), 86);
+        lv_obj_set_pos(tb, kCardX + i * (tw + 9), 88);
         EnableClick(tb, OnRoutineTabClick, reinterpret_cast<void*>(static_cast<intptr_t>(i)));
         lv_obj_center(MakeText(tb, kTabs[i], ui_theme::TextPrimary(), TextSize::kSmall, true));
         g_routine_tab_btns[i] = tb;
@@ -6372,7 +7278,7 @@ void CreateRoutinePage(lv_obj_t* parent) {
      * 才能在触摸屏任意位置上下顺滑滚动「日常事项 / 上学准备 / 喝水提醒」全部内容） */
     g_routine_content = lv_obj_create(parent);
     Reset(g_routine_content);
-    lv_obj_set_pos(g_routine_content, kCardX, 126);
+    lv_obj_set_pos(g_routine_content, kCardX, 128);
     lv_obj_set_size(g_routine_content, kCardW, 276);
     lv_obj_add_flag(g_routine_content, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(g_routine_content, LV_OBJ_FLAG_SCROLLABLE);
@@ -6708,6 +7614,119 @@ void InstallRoutineHandler() {
 #endif
 }
 
+/* ================= 计时模式重力手势 ================= */
+/* 四个重力方向（界面 0/90/180/270 度）分别对应 5/10/20/40 分钟，
+ * 计时器页可见时：旋转到某个方向自动设置并开始倒计时；
+ * 正面朝上平放暂停运行中的倒计时，正面朝下平放取消计时；
+ * 平放后重新直立时，暂停中的倒计时继续计时，否则按当前直立方向开始倒计时。 */
+constexpr int kGravityTimerSec[4] = {5 * 60, 10 * 60, 20 * 60, 40 * 60};
+std::atomic<int> g_gravity_pending_quadrant{-1};
+std::atomic<int> g_gravity_pending_flat{0}; /* 1=正面朝上，-1=正面朝下，0=无 */
+std::atomic<int> g_gravity_pending_upright{-1}; /* 平放后重新直立的朝向 0..3，-1=无 */
+std::atomic<bool> g_gravity_async_scheduled{false};
+
+bool IsGravityTimerPageActive() {
+    const UiManager& ui = UiManager::GetInstance();
+    return ui.IsPageVisible() && ui.CurrentPageId() == "timer";
+}
+
+void ApplyGravityTimerQuadrant(int quadrant) {
+    if (!IsGravityTimerPageActive()) {
+        return;
+    }
+    const int q = quadrant & 3;
+    TimerApp& timer = TimerApp::GetInstance();
+    if (timer.Get().reminding) {
+        music::MusicApp::Get().EndDuck();
+    }
+    timer.Start(kGravityTimerSec[q]);
+    ESP_LOGI(kTag, "Gravity timer: %d deg -> %d min", q * 90, kGravityTimerSec[q] / 60);
+    g_timer_seen_rev = 0xFFFFFFFFu;
+    TimerRender();
+}
+
+void ApplyGravityFlatGesture(int face_up) {
+    if (!IsGravityTimerPageActive()) {
+        return;
+    }
+    TimerApp& timer = TimerApp::GetInstance();
+    const TimerApp::Snapshot snapshot = timer.Get();
+    if (face_up) {
+        /* 正面朝上：仅在倒计时正在运行时暂停，已暂停/空闲不处理 */
+        if (!snapshot.running || !timer.Pause()) {
+            return;
+        }
+        ESP_LOGI(kTag, "Gravity flat face-up: timer paused");
+    } else {
+        /* 正面朝下：取消计时（运行中/已暂停/到点提醒中均取消） */
+        if (!snapshot.running && !snapshot.active && !snapshot.finished && !snapshot.reminding) {
+            return;
+        }
+        if (snapshot.reminding) {
+            timer.AcknowledgeReminder();
+            music::MusicApp::Get().EndDuck();
+        } else {
+            timer.Stop();
+        }
+        ESP_LOGI(kTag, "Gravity flat face-down: timer cancelled");
+    }
+    g_timer_seen_rev = 0xFFFFFFFFu;
+    TimerRender();
+}
+
+void ApplyGravityUpright(int quadrant) {
+    if (!IsGravityTimerPageActive()) {
+        return;
+    }
+    TimerApp& timer = TimerApp::GetInstance();
+    const TimerApp::Snapshot snapshot = timer.Get();
+    if (snapshot.running) {
+        return;
+    }
+    if (snapshot.active && !snapshot.reminding && !snapshot.finished &&
+        snapshot.remaining_seconds > 0) {
+        /* 暂停后再直立：继续剩余倒计时 */
+        if (timer.Resume()) {
+            ESP_LOGI(kTag, "Gravity upright: timer resumed");
+            g_timer_seen_rev = 0xFFFFFFFFu;
+            TimerRender();
+        }
+        return;
+    }
+    /* 空闲 / 已取消 / 到点状态：按当前直立方向设置并开始倒计时 */
+    ApplyGravityTimerQuadrant(quadrant);
+}
+
+void ProcessPendingGravityEvents() {
+    g_gravity_async_scheduled.store(false, std::memory_order_release);
+    /* 先处理“平放后直立”，再处理朝向变化：若直立到新方向，随后的朝向事件会切到该方向预设。 */
+    const int upright = g_gravity_pending_upright.exchange(-1, std::memory_order_acq_rel);
+    if (upright >= 0) {
+        ApplyGravityUpright(upright);
+    }
+    const int quadrant = g_gravity_pending_quadrant.exchange(-1, std::memory_order_acq_rel);
+    if (quadrant >= 0) {
+        ApplyGravityTimerQuadrant(quadrant);
+    }
+    const int flat = g_gravity_pending_flat.exchange(0, std::memory_order_acq_rel);
+    if (flat != 0) {
+        ApplyGravityFlatGesture(flat > 0 ? 1 : 0);
+    }
+}
+
+void AsyncApplyGravityEvents(void*) { ProcessPendingGravityEvents(); }
+
+void ScheduleGravityEventProcessing() {
+#ifdef ESP_PLATFORM
+    if (Display* display = Board::GetInstance().GetDisplay(); display != nullptr) {
+        DisplayLockGuard lock(display);
+        if (lock && !g_gravity_async_scheduled.exchange(true, std::memory_order_acq_rel)) {
+            lv_async_call(AsyncApplyGravityEvents, nullptr);
+        }
+    }
+#endif
+}
+
 /* ================= 统一业务心跳（500ms） ================= */
 std::atomic<bool> g_theme_external_refresh{false};
 void TriggerThemeRebuild();
@@ -6716,6 +7735,7 @@ void AppTick(lv_timer_t*) {
     if (g_theme_external_refresh.exchange(false, std::memory_order_acq_rel)) {
         TriggerThemeRebuild();
     }
+    ProcessPendingGravityEvents();
     static uint32_t s_tick_count = 0;
     ++s_tick_count;
 
@@ -6823,8 +7843,9 @@ void InstallTimerHandler() {
     TimerApp::GetInstance().SetFinishHandler([&app]() {
         app.Schedule([]() {
             music::MusicApp::Get().DuckForAlert(5000);
-            Application::GetInstance().Alert("计时器", "倒计时已结束", "neutral",
-                                             Lang::Sounds::OGG_VIBRATION);
+            Application::GetInstance().Alert("计时器", "倒计时已结束", "neutral");
+            /* 倒计时结束本地合成“滴滴滴”提示音，离线也响 */
+            Application::GetInstance().GetAudioService().PlayBeep(3);
         });
     });
     TimerApp::GetInstance().SetWarningHandler([&app](const std::string& text, int) {
@@ -6845,10 +7866,11 @@ void InstallTimerHandler() {
             } else {
                 std::snprintf(status, sizeof(status), "超时 %d 分", count - 1);
             }
-            Application::GetInstance().Alert(status, text.c_str(), "neutral",
-                                             Lang::Sounds::OGG_VIBRATION);
+            Application::GetInstance().Alert(status, text.c_str(), "neutral");
+            /* 闹钟“滴滴滴”持续循环响，直到用户关闭计时器/停止提醒（取消提醒时停止） */
+            Application::GetInstance().GetAudioService().StartAlarmBeep();
             Application::GetInstance().PromptVoice(count <= 1 ? "计时器到了" : "计时器超时了",
-                                                   true);
+                                                   false);
         });
     });
 #endif
@@ -6921,8 +7943,10 @@ void ResetAllWidgetPointersForTheme() {
     g_home_badge_music = nullptr;
     g_home_badge_routine = nullptr;
     g_home_pager = nullptr;
-    g_home_dot[0] = nullptr;
-    g_home_dot[1] = nullptr;
+    g_home_tile_tap = HomeTileTapState{};
+    for (int i = 0; i < kHomePageCount; ++i) {
+        g_home_dot[i] = nullptr;
+    }
 
     g_ai_log = nullptr;
     g_ai_pill = nullptr;
@@ -6930,14 +7954,18 @@ void ResetAllWidgetPointersForTheme() {
     g_ai_mic_btn = nullptr;
     g_ai_mic_icon = nullptr;
 
-    g_timer_arc = nullptr;
+    for (int i = 0; i < kTimerSegCount; ++i) {
+        g_timer_segs[i] = nullptr;
+        g_timer_seg_state[i] = 0;
+        g_timer_seg_q[i] = 0;
+    }
     g_timer_digits = nullptr;
     g_timer_state_pill = nullptr;
     g_timer_state = nullptr;
     g_timer_task = nullptr;
-    g_timer_duration = nullptr;
     g_timer_toggle = nullptr;
     g_timer_reset_label = nullptr;
+    g_timer_presets = nullptr;
     for (int i = 0; i < kPresetCount; ++i) {
         g_preset_cards[i] = nullptr;
         g_preset_labels[i] = nullptr;
@@ -7020,6 +8048,7 @@ void ResetAllWidgetPointersForTheme() {
     g_settings_vol_val = nullptr;
     g_wifi_confirm_modal = nullptr;
     g_theme_modal = nullptr;
+    g_home_swipe_active = false;
 
     if (g_idea_anim_timer != nullptr) {
         lv_timer_pause(g_idea_anim_timer);
@@ -7112,6 +8141,21 @@ void RequestThemeRefresh() {
         TriggerThemeRebuild();
     }
 #endif
+}
+
+void OnGravityOrientationChanged(int quadrant) {
+    g_gravity_pending_quadrant.store(quadrant & 3, std::memory_order_release);
+    ScheduleGravityEventProcessing();
+}
+
+void OnGravityFlatGesture(bool face_up) {
+    g_gravity_pending_flat.store(face_up ? 1 : -1, std::memory_order_release);
+    ScheduleGravityEventProcessing();
+}
+
+void OnGravityUpright(int quadrant) {
+    g_gravity_pending_upright.store(quadrant & 3, std::memory_order_release);
+    ScheduleGravityEventProcessing();
 }
 
 void Initialize(lv_obj_t* root, const lv_font_t* font) {

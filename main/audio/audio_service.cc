@@ -1,5 +1,7 @@
 #include "audio_service.h"
 #include <esp_log.h>
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)                                        \
@@ -862,6 +864,160 @@ void AudioService::PlaySound(const std::string_view& ogg) {
         });
     demuxer->Reset();
     demuxer->Process(buf, size);
+}
+
+namespace {
+struct BeepTaskArg {
+    AudioService* service;
+    int beeps;
+    bool loop;
+};
+
+/* 闹钟“滴滴滴”音色：2.1kHz 基频 + 3/5 次谐波，近似电子闹钟/压电蜂鸣器的清脆短音；
+ * 三声一组（每声 110ms、间隔 75ms），循环时组间停顿 420ms。 */
+constexpr int kBeepFreqHz = 2093;
+constexpr int kBeepOnMs = 110;
+constexpr int kBeepOffMs = 75;
+constexpr int kBeepBurstPauseMs = 420;
+constexpr int kBeepFadeMs = 5; /* 起落淡入淡出，避免爆音 */
+constexpr int kBeepChunkMs = 20; /* 分块写 I2S，每块只短暂持有输出锁 */
+constexpr int kBeepAmplitude = 13000;
+constexpr float kBeepTwoPi = 6.28318530718f;
+
+void AppendBeepBurst(std::vector<int16_t>& pcm, int sample_rate, int channels, int beeps,
+                     bool with_pause) {
+    const int on_samples = sample_rate * kBeepOnMs / 1000;
+    const int off_samples = sample_rate * kBeepOffMs / 1000;
+    const int pause_samples = sample_rate * kBeepBurstPauseMs / 1000;
+    const int fade_samples = sample_rate * kBeepFadeMs / 1000;
+    for (int b = 0; b < beeps; ++b) {
+        for (int i = 0; i < on_samples; ++i) {
+            float env = 1.0f;
+            if (fade_samples > 0) {
+                if (i < fade_samples) {
+                    env = static_cast<float>(i) / fade_samples;
+                } else if (i > on_samples - fade_samples) {
+                    env = static_cast<float>(on_samples - i) / fade_samples;
+                }
+            }
+            const float w = kBeepTwoPi * static_cast<float>(kBeepFreqHz) *
+                            static_cast<float>(i) / static_cast<float>(sample_rate);
+            const float wave =
+                (std::sin(w) + std::sin(3.0f * w) * 0.33f + std::sin(5.0f * w) * 0.2f) / 1.35f;
+            const int16_t v =
+                static_cast<int16_t>(static_cast<float>(kBeepAmplitude) * env * wave);
+            for (int c = 0; c < channels; ++c) {
+                pcm.push_back(v);
+            }
+        }
+        const int gap = (b + 1 < beeps) ? off_samples : (with_pause ? pause_samples : 0);
+        for (int i = 0; i < gap * channels; ++i) {
+            pcm.push_back(0);
+        }
+    }
+}
+}  // namespace
+
+void AudioService::PlayBeep(int beeps) {
+    if (service_stopped_.load() || codec_ == nullptr || beeps <= 0) {
+        return;
+    }
+    auto* arg = new BeepTaskArg{this, beeps, false};
+    auto entry = [](void* p) {
+        auto* a = static_cast<BeepTaskArg*>(p);
+        AudioService* service = a->service;
+        const int beeps = a->beeps;
+        const bool loop = a->loop;
+        delete a;
+        service->EmitBeeps(beeps, loop);
+        if (loop) {
+            service->alarm_beep_running_.store(false);
+        }
+        vTaskDelete(nullptr);
+    };
+    if (xTaskCreate(entry, "audio_beep", 4096, arg, 5, nullptr) != pdPASS) {
+        delete arg;
+        ESP_LOGW(TAG, "Failed to create beep task");
+    }
+}
+
+void AudioService::StartAlarmBeep() {
+    if (service_stopped_.load() || codec_ == nullptr) {
+        return;
+    }
+    alarm_beep_stop_.store(false);
+    if (alarm_beep_running_.exchange(true)) {
+        return; /* 已在循环响，不重复起任务 */
+    }
+    auto* arg = new BeepTaskArg{this, 3, true};
+    auto entry = [](void* p) {
+        auto* a = static_cast<BeepTaskArg*>(p);
+        AudioService* service = a->service;
+        const int beeps = a->beeps;
+        delete a;
+        service->EmitBeeps(beeps, true);
+        service->alarm_beep_running_.store(false);
+        if (service->callbacks_.on_alarm_beep_stopped) {
+            service->callbacks_.on_alarm_beep_stopped();
+        }
+        vTaskDelete(nullptr);
+    };
+    if (xTaskCreate(entry, "audio_alarm", 4096, arg, 5, nullptr) != pdPASS) {
+        delete arg;
+        alarm_beep_running_.store(false);
+        ESP_LOGW(TAG, "Failed to create alarm beep task");
+        return;
+    }
+    if (callbacks_.on_alarm_beep_started) {
+        callbacks_.on_alarm_beep_started();
+    }
+}
+
+void AudioService::StopAlarmBeep() {
+    /* 只置标志，任务会在下一个 20ms 分块处立刻停声退出；任意任务/持锁上下文均可调用 */
+    alarm_beep_stop_.store(true);
+}
+
+void AudioService::EmitBeeps(int beeps, bool loop) {
+    if (codec_ == nullptr || beeps <= 0) {
+        return;
+    }
+    /* 倒计时结束“滴滴滴”提示音不受系统音量影响：播放期间临时强制最大音量，结束后恢复系统音量。 */
+    constexpr int kBeepForcedVolume = 100;
+    {
+        std::lock_guard<std::mutex> output_lock(output_write_mutex_);
+        codec_->SetTemporaryOutputVolume(kBeepForcedVolume);
+    }
+    const int sample_rate =
+        codec_->output_sample_rate() > 0 ? codec_->output_sample_rate() : 24000;
+    const int channels = codec_->output_channels() > 0 ? codec_->output_channels() : 1;
+    std::vector<int16_t> burst;
+    AppendBeepBurst(burst, sample_rate, channels, beeps, loop);
+    const size_t chunk_samples =
+        static_cast<size_t>(std::max(1, sample_rate * kBeepChunkMs / 1000)) * channels;
+    std::vector<int16_t> chunk;
+    bool running = true;
+    while (running) {
+        for (size_t off = 0; off < burst.size(); off += chunk_samples) {
+            if (service_stopped_.load() || (loop && alarm_beep_stop_.load())) {
+                running = false;
+                break;
+            }
+            const size_t end = std::min(burst.size(), off + chunk_samples);
+            chunk.assign(burst.begin() + off, burst.begin() + end);
+            if (!WriteMusicPcm(chunk)) {
+                running = false;
+                break;
+            }
+        }
+        if (!loop) {
+            break;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> output_lock(output_write_mutex_);
+        codec_->SetTemporaryOutputVolume(-1);
+    }
 }
 
 bool AudioService::IsIdle() {
