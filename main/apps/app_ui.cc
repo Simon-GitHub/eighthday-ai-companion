@@ -8270,6 +8270,8 @@ void SetScreenSleeping(bool sleeping) {
     }
 }
 
+bool IsScreenSleeping() { return g_screen_sleeping.load(std::memory_order_acquire); }
+
 void OnGravityOrientationChanged(int quadrant) {
     g_gravity_pending_quadrant.store(quadrant & 3, std::memory_order_release);
     ScheduleGravityEventProcessing();

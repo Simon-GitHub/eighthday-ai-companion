@@ -1,4 +1,5 @@
 #include "application.h"
+#include "app_ui.h"
 #include "assets.h"
 #include "assets/lang_config.h"
 #include "audio_codec.h"
@@ -462,8 +463,8 @@ void Application::Run() {
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
-            // Print debug info every 10 seconds
-            if (clock_ticks_ % 10 == 0) {
+            // Print debug info every 10 seconds (skip while the screen is sleeping)
+            if (clock_ticks_ % 10 == 0 && !AppUi::IsScreenSleeping()) {
                 SystemInfo::PrintHeapStats();
                 // SystemInfo::PrintTaskList();
                 // SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000));

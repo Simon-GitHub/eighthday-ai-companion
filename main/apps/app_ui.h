@@ -31,6 +31,7 @@ void RequestThemeRefresh();
 
 // 板级息屏/亮屏状态通知：息屏期间 UI 心跳跳过重绘并降低电量采样频率，亮屏时强制刷新一次。
 void SetScreenSleeping(bool sleeping);
+bool IsScreenSleeping();
 
 // 通知应用层重力方向变化（quadrant: 0..3，分别对应界面 0/90/180/270 度）。
 // 可由板级 IMU 任务跨线程调用；计时器页可见时，旋转到对应方向会自动设置并开始倒计时。

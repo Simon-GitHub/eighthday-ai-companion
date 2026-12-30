@@ -222,6 +222,7 @@ private:
     PowerSaveTimer* power_save_timer_;
     esp_timer_handle_t dim_timer_ = nullptr;
     bool screen_dimmed_ = false;
+    bool display_invalidation_paused_ = false;
     std::atomic<bool> screen_sleeping_{false};
     /* 记录本次息屏是否由空闲定时器触发：定时器退出休眠时只恢复自己触发的息屏，
      * 不影响物理 KEY 手动息屏（需由按键/触摸/语音交互恢复）。 */
@@ -311,6 +312,24 @@ private:
         });
     }
 
+    /* 息屏期间暂停 LVGL 无效化/渲染（触摸中断仍可唤醒），避免面板关闭后仍产生 SPI 重绘。
+     * lv_display_enable_invalidation 是计数接口，用 display_invalidation_paused_ 保证配对。 */
+    void SetDisplayInvalidationPaused(bool paused) {
+        if (display_invalidation_paused_ == paused) {
+            return;
+        }
+        display_invalidation_paused_ = paused;
+        if (Display* display = GetDisplay()) {
+            DisplayLockGuard lock(display);
+            if (lv_display_t* disp = lv_display_get_default()) {
+                lv_display_enable_invalidation(disp, !paused);
+                if (!paused) {
+                    lv_obj_invalidate(lv_screen_active());
+                }
+            }
+        }
+    }
+
     /* 息屏/亮屏统一入口：只关显示面板与背光，CPU、语音唤醒与桌面功能继续运行。 */
     void SleepScreen(const char* reason, bool from_idle_timeout) {
         sleep_from_power_save_.store(from_idle_timeout, std::memory_order_release);
@@ -322,6 +341,7 @@ private:
         }
         screen_dimmed_ = false;
         AppUi::SetScreenSleeping(true);
+        SetDisplayInvalidationPaused(true);
         ESP_LOGI(TAG, "Screen off (%s; wake word remains active)", reason);
         if (Backlight* backlight = GetBacklight()) {
             backlight->SetBrightness(0);
@@ -335,6 +355,7 @@ private:
         }
         screen_dimmed_ = false;
         AppUi::SetScreenSleeping(false);
+        SetDisplayInvalidationPaused(false);
         ESP_LOGI(TAG, "Screen on (%s)", reason);
         if (Backlight* backlight = GetBacklight()) {
             backlight->RestoreBrightness();
