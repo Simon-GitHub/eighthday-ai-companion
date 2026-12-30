@@ -72,6 +72,12 @@ void PowerSaveTimer::ApplySettings() {
             seconds_from_minutes(settings.GetInt("sleep_dim_min", -1), default_seconds_to_sleep_);
         eff_shutdown = seconds_from_minutes(settings.GetInt("sleep_off_min", -1),
                                             default_seconds_to_shutdown_);
+        // 设置页可配置秒级自动熄屏时间（ui/off_sec，0 表示关闭）；存在时优先于旧分钟配置。
+        Settings ui_settings("ui", false);
+        const int off_sec = ui_settings.GetInt("off_sec", -1);
+        if (off_sec >= 0) {
+            eff_sleep = off_sec == 0 ? -1 : off_sec;
+        }
     }
     if (eff_sleep != seconds_to_sleep_ || eff_shutdown != seconds_to_shutdown_) {
         ESP_LOGI(TAG, "Sleep timers updated: sleep=%d s, shutdown=%d s", eff_sleep, eff_shutdown);

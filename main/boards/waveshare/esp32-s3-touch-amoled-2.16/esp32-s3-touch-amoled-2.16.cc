@@ -248,19 +248,35 @@ private:
         return false;
     }
 
-    /* 空闲 30 秒调暗、60 秒熄屏：仅调暗面板亮度，不关闭语音唤醒与桌面业务。 */
-    static constexpr uint64_t kDimAfterUs = 30ULL * 1000 * 1000;
+    /* 空闲调暗/熄屏：调暗时长由设置页 ui/dim_sec 配置（默认 30 秒，0=关闭），
+     * 熄屏时长由 ui/off_sec 配置（默认 60 秒，经 PowerSaveTimer 生效）。 */
+    static constexpr int kDefaultDimSec = 30;
     static constexpr uint8_t kDimBrightness = 35;
 
-    /* 任意用户/语音活动：复位 60 秒息屏倒计时与 30 秒调暗定时器，并恢复被调暗的亮度。 */
+    int LoadDimSeconds() {
+        Settings settings("ui", false);
+        const int dim_sec = settings.GetInt("dim_sec", kDefaultDimSec);
+        return dim_sec < 0 ? 0 : dim_sec;
+    }
+
+    void RestartDimTimer() {
+        if (dim_timer_ == nullptr) {
+            return;
+        }
+        esp_timer_stop(dim_timer_);
+        const int dim_sec = LoadDimSeconds();
+        if (dim_sec > 0) {
+            esp_timer_start_once(dim_timer_,
+                                 static_cast<uint64_t>(dim_sec) * 1000ULL * 1000ULL);
+        }
+    }
+
+    /* 任意用户/语音活动：复位自动熄屏倒计时与自动调暗定时器，并恢复被调暗的亮度。 */
     void NoteActivity() {
         if (power_save_timer_ != nullptr) {
             power_save_timer_->WakeUp();
         }
-        if (dim_timer_ != nullptr) {
-            esp_timer_stop(dim_timer_);
-            esp_timer_start_once(dim_timer_, kDimAfterUs);
-        }
+        RestartDimTimer();
         if (screen_dimmed_) {
             screen_dimmed_ = false;
             if (Backlight* backlight = GetBacklight()) {
@@ -279,12 +295,16 @@ private:
             if (!wifi_settings.GetBool("sleep_mode", true)) {
                 return; /* 用户在配网页关闭了自动休眠 */
             }
+            if (LoadDimSeconds() <= 0) {
+                return; /* 设置页已关闭自动调暗 */
+            }
             /* 与 PowerSaveTimer 一致：仅在系统空闲待机时调暗，对话/播报/音乐/提醒期间保持亮度。 */
             if (!Application::GetInstance().CanEnterSleepMode()) {
                 return;
             }
             screen_dimmed_ = true;
-            ESP_LOGI(TAG, "Screen dim to %u%% (idle 30s)", static_cast<unsigned>(kDimBrightness));
+            ESP_LOGI(TAG, "Screen dim to %u%% (idle %ds)", static_cast<unsigned>(kDimBrightness),
+                     LoadDimSeconds());
             if (Backlight* backlight = GetBacklight()) {
                 backlight->SetBrightness(kDimBrightness);
             }
@@ -319,10 +339,7 @@ private:
         if (Backlight* backlight = GetBacklight()) {
             backlight->RestoreBrightness();
         }
-        if (dim_timer_ != nullptr) {
-            esp_timer_stop(dim_timer_);
-            esp_timer_start_once(dim_timer_, kDimAfterUs);
-        }
+        RestartDimTimer();
     }
 
     void InitializePowerSaveTimer() {
@@ -363,6 +380,9 @@ private:
         });
         power_save_timer_->SetEnabled(true);
         NoteActivity();
+        Settings ui_idle("ui", false);
+        ESP_LOGI(TAG, "Idle timeout config: dim=%ds, off=%ds", LoadDimSeconds(),
+                 ui_idle.GetInt("off_sec", 60));
     }
 
     void InitializeCodecI2c() {

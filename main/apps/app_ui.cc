@@ -4734,7 +4734,18 @@ void CreateHanziPage(lv_obj_t* parent) {
 /* ================= 设置 ================= */
 constexpr int kBrightLevels[] = {25, 50, 75, 100};
 constexpr int kBrightLevelCount = 4;
+/* 自动调暗 / 自动熄屏：0 表示关闭，单位秒；默认 30 秒调暗、60 秒熄屏。 */
+constexpr int kDimOptionsSec[] = {0, 15, 30, 60};
+constexpr int kDimOptionCount = 4;
+constexpr int kOffOptionsSec[] = {0, 30, 60, 120};
+constexpr int kOffOptionCount = 4;
+constexpr int kDefaultDimSec = 30;
+constexpr int kDefaultOffSec = 60;
 lv_obj_t* g_bright_value = nullptr;
+lv_obj_t* g_dim_value = nullptr;
+lv_obj_t* g_off_value = nullptr;
+int g_dim_level_index = 2;
+int g_off_level_index = 2;
 lv_obj_t* g_settings_wifi_sub = nullptr;
 lv_obj_t* g_settings_about_sub = nullptr;
 lv_obj_t* g_wifi_confirm_modal = nullptr;
@@ -4774,6 +4785,52 @@ int BrightnessLevelIndex(int brightness) {
             idx = i;
     }
     return idx;
+}
+
+int IntervalOptionIndex(const int* options, int count, int seconds) {
+    for (int i = 0; i < count; ++i) {
+        if (options[i] == seconds)
+            return i;
+    }
+    return 0;
+}
+
+void FormatIntervalValue(char* buf, size_t size, int seconds) {
+    if (seconds <= 0) {
+        std::snprintf(buf, size, "关闭");
+    } else {
+        std::snprintf(buf, size, "%d秒", seconds);
+    }
+}
+
+void OnDimCycle(lv_event_t*) {
+    g_dim_level_index = (g_dim_level_index + 1) % kDimOptionCount;
+    const int seconds = kDimOptionsSec[g_dim_level_index];
+#ifdef ESP_PLATFORM
+    {
+        Settings settings("ui", true);
+        settings.SetInt("dim_sec", seconds);
+    }
+    ESP_LOGI(kTag, "auto dim -> %ds", seconds);
+#endif
+    char buf[16];
+    FormatIntervalValue(buf, sizeof(buf), seconds);
+    SetLabelIfChanged(g_dim_value, buf);
+}
+
+void OnOffCycle(lv_event_t*) {
+    g_off_level_index = (g_off_level_index + 1) % kOffOptionCount;
+    const int seconds = kOffOptionsSec[g_off_level_index];
+#ifdef ESP_PLATFORM
+    {
+        Settings settings("ui", true);
+        settings.SetInt("off_sec", seconds);
+    }
+    ESP_LOGI(kTag, "auto screen off -> %ds", seconds);
+#endif
+    char buf[16];
+    FormatIntervalValue(buf, sizeof(buf), seconds);
+    SetLabelIfChanged(g_off_value, buf);
 }
 
 void OnWifiSwitchToggle(lv_event_t* e) {
@@ -4909,6 +4966,16 @@ void CreateSettingsPage(lv_obj_t* parent) {
     if (Backlight* bl = Board::GetInstance().GetBacklight()) {
         g_bright_level_index = BrightnessLevelIndex(bl->brightness());
     }
+    {
+        Settings ui_settings("ui", false);
+        g_dim_level_index = IntervalOptionIndex(
+            kDimOptionsSec, kDimOptionCount, ui_settings.GetInt("dim_sec", kDefaultDimSec));
+        g_off_level_index = IntervalOptionIndex(
+            kOffOptionsSec, kOffOptionCount, ui_settings.GetInt("off_sec", kDefaultOffSec));
+    }
+#else
+    g_dim_level_index = IntervalOptionIndex(kDimOptionsSec, kDimOptionCount, kDefaultDimSec);
+    g_off_level_index = IntervalOptionIndex(kOffOptionsSec, kOffOptionCount, kDefaultOffSec);
 #endif
 
     constexpr int kCardX = ui_theme::kPagePadX;
@@ -5024,6 +5091,40 @@ void CreateSettingsPage(lv_obj_t* parent) {
     lv_obj_t* ba =
         MakeIcon20(bright_row, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT, ui_theme::TextSecondary());
     lv_obj_align(ba, LV_ALIGN_RIGHT_MID, -12, 0);
+
+    /* 3.1 自动调暗：空闲多久后降低背光亮度（0=关闭，默认 30 秒） */
+    lv_obj_t* dim_row = MakeCard(list, kCardW, row_h, ui_theme::kRadiusCard);
+    lv_obj_set_pos(dim_row, 0, y);
+    y += row_h + gap;
+    EnableClick(dim_row, OnDimCycle, nullptr);
+    make_icon_box(dim_row, MATERIAL_SYMBOLS_SCHEDULE, ui_theme::TileMistBg(),
+                  ui_theme::TileMistFg());
+    lv_obj_t* dmt = MakeSettingsText(dim_row, "自动调暗", ui_theme::TextPrimary(), 0);
+    lv_obj_align(dmt, LV_ALIGN_LEFT_MID, 66, kSettingsTextDy);
+    char dbuf[16];
+    FormatIntervalValue(dbuf, sizeof(dbuf), kDimOptionsSec[g_dim_level_index]);
+    g_dim_value = MakeSettingsText(dim_row, dbuf, ui_theme::AccentForest(), 100);
+    lv_obj_align(g_dim_value, LV_ALIGN_RIGHT_MID, -40, kSettingsTextDy);
+    lv_obj_t* da =
+        MakeIcon20(dim_row, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT, ui_theme::TextSecondary());
+    lv_obj_align(da, LV_ALIGN_RIGHT_MID, -12, 0);
+
+    /* 3.2 自动熄屏：空闲多久后关闭显示面板（0=关闭，默认 60 秒） */
+    lv_obj_t* off_row = MakeCard(list, kCardW, row_h, ui_theme::kRadiusCard);
+    lv_obj_set_pos(off_row, 0, y);
+    y += row_h + gap;
+    EnableClick(off_row, OnOffCycle, nullptr);
+    make_icon_box(off_row, MATERIAL_SYMBOLS_POWER_SETTINGS_NEW, ui_theme::TileApricotBg(),
+                  ui_theme::TileApricotFg());
+    lv_obj_t* oft = MakeSettingsText(off_row, "自动熄屏", ui_theme::TextPrimary(), 0);
+    lv_obj_align(oft, LV_ALIGN_LEFT_MID, 66, kSettingsTextDy);
+    char obuf[16];
+    FormatIntervalValue(obuf, sizeof(obuf), kOffOptionsSec[g_off_level_index]);
+    g_off_value = MakeSettingsText(off_row, obuf, ui_theme::AccentForest(), 100);
+    lv_obj_align(g_off_value, LV_ALIGN_RIGHT_MID, -40, kSettingsTextDy);
+    lv_obj_t* oa =
+        MakeIcon20(off_row, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT, ui_theme::TextSecondary());
+    lv_obj_align(oa, LV_ALIGN_RIGHT_MID, -12, 0);
 
     /* 4. 重新配网 */
     lv_obj_t* reconfig = MakeCard(list, kCardW, row_h, ui_theme::kRadiusCard);
@@ -8060,6 +8161,8 @@ void ResetAllWidgetPointersForTheme() {
     g_hanzi_seen_revision = -1;
 
     g_bright_value = nullptr;
+    g_dim_value = nullptr;
+    g_off_value = nullptr;
     g_settings_wifi_sub = nullptr;
     g_settings_about_sub = nullptr;
     g_settings_vol_val = nullptr;
