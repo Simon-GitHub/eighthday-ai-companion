@@ -2,6 +2,13 @@ CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 
+# Power management: DFS (40-240MHz) + auto light sleep while idle.
+# PowerSaveTimer enables this on entering screen-sleep (wake word is paused there).
+CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+# PM_SLP_DISABLE_GPIO 会被 ESP_SLEEP_GPIO_RESET_WORKAROUND（S3 防静电复位）强制选中；
+# PA 输出脚在板级代码用 gpio_sleep_sel_dis 保持，避免轻睡眠期间悬空爆音。
+
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y

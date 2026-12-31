@@ -376,8 +376,9 @@ private:
         };
         ESP_ERROR_CHECK(esp_timer_create(&dim_timer_args, &dim_timer_));
 
-        // 仅息屏待机，不自动关机（cpu_max_freq=-1 保持 WakeNet9 语音唤醒与麦克风持续工作）。
-        power_save_timer_ = new PowerSaveTimer(-1, 60, -1);
+        // 空闲进入息屏时启用 DFS（40-240MHz）与自动轻睡眠；此路径会暂停唤醒词与麦克风，
+        // 息屏期间仅触摸/按键可唤醒，亮屏后自动恢复语音唤醒（CONFIG_PM_ENABLE 已开启）。
+        power_save_timer_ = new PowerSaveTimer(240, 60, -1);
         power_save_timer_->OnEnterSleepMode([this]() {
             if (IsDesktopActive()) {
                 /* 本回调运行在 esp_timer 任务，恢复背光/显示需投递到主任务。 */
@@ -734,6 +735,9 @@ public:
             AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
             AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR, AUDIO_CODEC_ES7210_ADDR,
             AUDIO_INPUT_REFERENCE, 30.0f, -1, 0.0f, AUDIO_CODEC_PA_VOLTAGE);
+        /* 轻睡眠默认禁用 GPIO 输出（ESP_SLEEP_GPIO_RESET_WORKAROUND 强制），
+         * PA 脚保持正常配置避免悬空爆音。 */
+        gpio_sleep_sel_dis(AUDIO_CODEC_PA_PIN);
         return &audio_codec;
     }
 
