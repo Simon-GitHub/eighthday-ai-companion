@@ -2603,6 +2603,8 @@ int g_timer_last_total = -1;
 bool g_timer_last_running = false;
 bool g_timer_last_reminding = false;
 unsigned g_timer_seen_rev = 0xFFFFFFFFu;
+/* 正面朝下取消计时后抑制重力自动开始，直到再次正面朝上或用户点开始按钮。 */
+std::atomic<bool> g_gravity_suppress_start{false};
 
 void TimerRender() {
     const TimerApp::Snapshot timer = TimerApp::GetInstance().Get();
@@ -2780,6 +2782,8 @@ void TimerRender() {
 void OnTimerStartPause(lv_event_t*) {
     TimerApp& timer = TimerApp::GetInstance();
     const TimerApp::Snapshot snapshot = timer.Get();
+    /* 用户手动点开始：解除正面朝下取消后的重力开始抑制 */
+    g_gravity_suppress_start.store(false, std::memory_order_release);
     if (snapshot.reminding) {
         timer.Start(snapshot.total_seconds, snapshot.task_name);
     } else if (snapshot.running) {
@@ -4741,9 +4745,15 @@ constexpr int kOffOptionsSec[] = {0, 30, 60, 120};
 constexpr int kOffOptionCount = 4;
 constexpr int kDefaultDimSec = 30;
 constexpr int kDefaultOffSec = 60;
+/* 重力计时四向预设（界面 0/90/180/270 度）：NVS ui/gt_dir0..3，单位分钟，默认 5/10/20/40。 */
+constexpr int kGravityMinOptions[] = {1, 3, 5, 10, 15, 20, 30, 40, 60};
+constexpr int kGravityMinOptionCount = 9;
+constexpr int kDefaultGravityTimerMin[4] = {5, 10, 20, 40};
 lv_obj_t* g_bright_value = nullptr;
 lv_obj_t* g_dim_value = nullptr;
 lv_obj_t* g_off_value = nullptr;
+lv_obj_t* g_gt_value[4] = {nullptr, nullptr, nullptr, nullptr};
+int g_gt_minutes[4] = {5, 10, 20, 40};
 int g_dim_level_index = 2;
 int g_off_level_index = 2;
 lv_obj_t* g_settings_wifi_sub = nullptr;
@@ -4831,6 +4841,31 @@ void OnOffCycle(lv_event_t*) {
     char buf[16];
     FormatIntervalValue(buf, sizeof(buf), seconds);
     SetLabelIfChanged(g_off_value, buf);
+}
+
+/* 重力计时预设行：点击循环切换该方向（0°/90°/180°/270°）的倒计时时长（分钟）。 */
+void OnGravityTimerCycle(lv_event_t* e) {
+    const int q = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+    int idx = 0;
+    for (int i = 0; i < kGravityMinOptionCount; ++i) {
+        if (kGravityMinOptions[i] == g_gt_minutes[q]) {
+            idx = i;
+        }
+    }
+    idx = (idx + 1) % kGravityMinOptionCount;
+    g_gt_minutes[q] = kGravityMinOptions[idx];
+#ifdef ESP_PLATFORM
+    {
+        char key[16];
+        std::snprintf(key, sizeof(key), "gt_dir%d", q);
+        Settings settings("ui", true);
+        settings.SetInt(key, g_gt_minutes[q]);
+    }
+    ESP_LOGI(kTag, "gravity timer dir%d -> %d min", q, g_gt_minutes[q]);
+#endif
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%d分钟", g_gt_minutes[q]);
+    SetLabelIfChanged(g_gt_value[q], buf);
 }
 
 void OnWifiSwitchToggle(lv_event_t* e) {
@@ -4972,6 +5007,11 @@ void CreateSettingsPage(lv_obj_t* parent) {
             kDimOptionsSec, kDimOptionCount, ui_settings.GetInt("dim_sec", kDefaultDimSec));
         g_off_level_index = IntervalOptionIndex(
             kOffOptionsSec, kOffOptionCount, ui_settings.GetInt("off_sec", kDefaultOffSec));
+        for (int i = 0; i < 4; ++i) {
+            char key[16];
+            std::snprintf(key, sizeof(key), "gt_dir%d", i);
+            g_gt_minutes[i] = ui_settings.GetInt(key, kDefaultGravityTimerMin[i]);
+        }
     }
 #else
     g_dim_level_index = IntervalOptionIndex(kDimOptionsSec, kDimOptionCount, kDefaultDimSec);
@@ -5125,6 +5165,28 @@ void CreateSettingsPage(lv_obj_t* parent) {
     lv_obj_t* oa =
         MakeIcon20(off_row, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT, ui_theme::TextSecondary());
     lv_obj_align(oa, LV_ALIGN_RIGHT_MID, -12, 0);
+
+    /* 3.3 重力计时预设：四个屏幕方向各自点击循环切换倒计时时长（分钟，默认 5/10/20/40） */
+    static constexpr const char* kGravityRowTitle[4] = {"重力计时·0°", "重力计时·90°",
+                                                        "重力计时·180°", "重力计时·270°"};
+    for (int i = 0; i < 4; ++i) {
+        lv_obj_t* gt_row = MakeCard(list, kCardW, row_h, ui_theme::kRadiusCard);
+        lv_obj_set_pos(gt_row, 0, y);
+        y += row_h + gap;
+        EnableClick(gt_row, OnGravityTimerCycle,
+                    reinterpret_cast<void*>(static_cast<intptr_t>(i)));
+        make_icon_box(gt_row, MATERIAL_SYMBOLS_REFRESH, ui_theme::TileEucalyptusBg(),
+                      ui_theme::TileEucalyptusFg());
+        lv_obj_t* gt_t = MakeSettingsText(gt_row, kGravityRowTitle[i], ui_theme::TextPrimary(), 0);
+        lv_obj_align(gt_t, LV_ALIGN_LEFT_MID, 66, kSettingsTextDy);
+        char gbuf[16];
+        std::snprintf(gbuf, sizeof(gbuf), "%d分钟", g_gt_minutes[i]);
+        g_gt_value[i] = MakeSettingsText(gt_row, gbuf, ui_theme::AccentForest(), 100);
+        lv_obj_align(g_gt_value[i], LV_ALIGN_RIGHT_MID, -40, kSettingsTextDy);
+        lv_obj_t* ga =
+            MakeIcon20(gt_row, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT, ui_theme::TextSecondary());
+        lv_obj_align(ga, LV_ALIGN_RIGHT_MID, -12, 0);
+    }
 
     /* 4. 重新配网 */
     lv_obj_t* reconfig = MakeCard(list, kCardW, row_h, ui_theme::kRadiusCard);
@@ -7716,11 +7778,11 @@ void InstallRoutineHandler() {
 }
 
 /* ================= 计时模式重力手势 ================= */
-/* 四个重力方向（界面 0/90/180/270 度）分别对应 5/10/20/40 分钟，
+/* 四个重力方向（界面 0/90/180/270 度）分别对应可配置的倒计时时长
+ * （NVS ui/gt_dir0..3，分钟，默认值见设置区 kDefaultGravityTimerMin），
  * 计时器页可见时：旋转到某个方向自动设置并开始倒计时；
  * 正面朝上平放暂停运行中的倒计时，正面朝下平放取消计时；
- * 平放后重新直立时，暂停中的倒计时继续计时，否则按当前直立方向开始倒计时。 */
-constexpr int kGravityTimerSec[4] = {5 * 60, 10 * 60, 20 * 60, 40 * 60};
+ * 正面朝下取消后的直立/转向不再自动开始计时，需先正面朝上再直立才会重新启用。 */
 std::atomic<int> g_gravity_pending_quadrant{-1};
 std::atomic<int> g_gravity_pending_flat{0}; /* 1=正面朝上，-1=正面朝下，0=无 */
 std::atomic<int> g_gravity_pending_upright{-1}; /* 平放后重新直立的朝向 0..3，-1=无 */
@@ -7731,17 +7793,36 @@ bool IsGravityTimerPageActive() {
     return ui.IsPageVisible() && ui.CurrentPageId() == "timer";
 }
 
+/* 读取某个重力方向（0..3）的预设时长（秒）：NVS ui/gt_dirN 单位分钟，默认 5/10/20/40。 */
+int GravityTimerSeconds(int quadrant) {
+    const int q = quadrant & 3;
+    char key[16];
+    std::snprintf(key, sizeof(key), "gt_dir%d", q);
+#ifdef ESP_PLATFORM
+    Settings settings("ui", false);
+    const int minutes = settings.GetInt(key, kDefaultGravityTimerMin[q]);
+#else
+    const int minutes = kDefaultGravityTimerMin[q];
+#endif
+    return std::clamp(minutes, 1, 24 * 60) * 60;
+}
+
 void ApplyGravityTimerQuadrant(int quadrant) {
     if (!IsGravityTimerPageActive()) {
         return;
     }
     const int q = quadrant & 3;
+    if (g_gravity_suppress_start.load(std::memory_order_acquire)) {
+        ESP_LOGI(kTag, "Gravity timer start suppressed until face-up re-arms");
+        return;
+    }
     TimerApp& timer = TimerApp::GetInstance();
     if (timer.Get().reminding) {
         music::MusicApp::Get().EndDuck();
     }
-    timer.Start(kGravityTimerSec[q]);
-    ESP_LOGI(kTag, "Gravity timer: %d deg -> %d min", q * 90, kGravityTimerSec[q] / 60);
+    const int seconds = GravityTimerSeconds(q);
+    timer.Start(seconds);
+    ESP_LOGI(kTag, "Gravity timer: %d deg -> %d min", q * 90, seconds / 60);
     g_timer_seen_rev = 0xFFFFFFFFu;
     TimerRender();
 }
@@ -7753,13 +7834,17 @@ void ApplyGravityFlatGesture(int face_up) {
     TimerApp& timer = TimerApp::GetInstance();
     const TimerApp::Snapshot snapshot = timer.Get();
     if (face_up) {
-        /* 正面朝上：仅在倒计时正在运行时暂停，已暂停/空闲不处理 */
+        /* 正面朝上：重新启用重力开始计时（并继续后面的暂停逻辑） */
+        g_gravity_suppress_start.store(false, std::memory_order_release);
+        /* 仅在倒计时正在运行时暂停，已暂停/空闲不处理 */
         if (!snapshot.running || !timer.Pause()) {
             return;
         }
         ESP_LOGI(kTag, "Gravity flat face-up: timer paused");
     } else {
-        /* 正面朝下：取消计时（运行中/已暂停/到点提醒中均取消） */
+        /* 正面朝下：取消计时（运行中/已暂停/到点提醒中均取消），
+         * 并抑制随后的直立/转向自动开始计时，直到再次正面朝上。 */
+        g_gravity_suppress_start.store(true, std::memory_order_release);
         if (!snapshot.running && !snapshot.active && !snapshot.finished && !snapshot.reminding) {
             return;
         }
@@ -7966,15 +8051,6 @@ void InstallTimerHandler() {
             Application::GetInstance().GetAudioService().PlayBeep(3);
         });
     });
-    TimerApp::GetInstance().SetWarningHandler([&app](const std::string& text, int) {
-        app.Schedule([text]() {
-            music::MusicApp::Get().DuckForAlert(6000);
-            Application::GetInstance().Alert("即将结束", text.c_str(), "neutral",
-                                             Lang::Sounds::OGG_POPUP);
-            // 云端 listen/detect 仅接受唤醒词级别的短文本，由大模型调 self.timer.status 播报详情。
-            Application::GetInstance().PromptVoice("计时器快到了", false);
-        });
-    });
     TimerApp::GetInstance().SetReminderHandler([&app](const std::string& text, int count) {
         app.Schedule([count, text]() {
             music::MusicApp::Get().DuckForAlert(8000);
@@ -8163,6 +8239,9 @@ void ResetAllWidgetPointersForTheme() {
     g_bright_value = nullptr;
     g_dim_value = nullptr;
     g_off_value = nullptr;
+    for (int i = 0; i < 4; ++i) {
+        g_gt_value[i] = nullptr;
+    }
     g_settings_wifi_sub = nullptr;
     g_settings_about_sub = nullptr;
     g_settings_vol_val = nullptr;

@@ -24,7 +24,6 @@ public:
         int remaining_seconds = 0;  // 剩余秒数（向上取整）
         int overdue_seconds = 0;    // 超时秒数（到期提醒中有效）
         bool running = false;
-        bool warned = false;     // 已触发剩余 10% 预警
         bool finished = false;   // 已归零且尚未被重新开始/复位/确认
         bool reminding = false;  // 处于"每分钟重复提醒"状态
         int reminder_count = 0;  // 已提醒次数（含首次）
@@ -66,10 +65,6 @@ public:
     // 到点回调（在 esp_timer 任务中执行，实现里不要直接操作 LVGL）。
     void SetFinishHandler(FinishHandler handler);
 
-    // 剩余 10% 预警回调（text 为提醒文案，remaining_seconds 为剩余秒数）。
-    using WarningHandler = std::function<void(const std::string& text, int remaining_seconds)>;
-    void SetWarningHandler(WarningHandler handler);
-
     // 需要语音提醒时调用（text 已按任务名生成，count 从 1 开始：1=刚结束，>=2=超时每分钟）。
     using ReminderHandler = std::function<void(const std::string& text, int count)>;
     void SetReminderHandler(ReminderHandler handler);
@@ -90,10 +85,8 @@ private:
     TimerApp(const TimerApp&) = delete;
     TimerApp& operator=(const TimerApp&) = delete;
 
-    static void OnWarnTimer(void* arg);
     static void OnFinishTimer(void* arg);
     static void OnRepeatTimer(void* arg);
-    void HandleWarn();
     void HandleFinish();
     void HandleRepeat();
     int64_t RemainingUsLocked() const;
@@ -103,7 +96,6 @@ private:
     std::string ReminderTextLocked(int count) const;
 
     mutable std::mutex mutex_;
-    esp_timer_handle_t warn_timer_ = nullptr;
     esp_timer_handle_t finish_timer_ = nullptr;
     esp_timer_handle_t repeat_timer_ = nullptr;
     int total_seconds_ = 300;
@@ -113,7 +105,6 @@ private:
     bool running_ = false;
     bool finished_ = false;
     bool reminding_ = false;
-    bool warned_ = false;
     bool active_ = false;
     bool reminder_enabled_ = true;
     int reminder_interval_seconds_ = kReminderIntervalSeconds;
@@ -121,7 +112,6 @@ private:
     std::string task_name_;
     unsigned revision_ = 0;
     FinishHandler finish_handler_;
-    WarningHandler warning_handler_;
     ReminderHandler reminder_handler_;
 };
 

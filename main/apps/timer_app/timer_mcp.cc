@@ -38,11 +38,6 @@ std::string StatusText(const TimerApp::Snapshot& snapshot) {
                " 次提醒）！请立刻语音提醒用户已经超时 " + std::to_string(overdue_min) +
                " 分钟，只做超时播报，严禁反问，不要询问是否关闭计时器、延长时间或再定一个计时器，也不要调用关闭/延长工具。";
     }
-    if (snapshot.running && snapshot.warned) {
-        return "【实时状态】计时器「" + task + "」快结束了，还剩 " +
-               TimerApp::FormatSpokenDuration(snapshot.remaining_seconds) +
-               "。请简短温和地语音提醒用户快结束了以及剩余时间，不要调用其他工具，也不要反问。";
-    }
     std::string text = "任务「" + task + "」";
     if (snapshot.finished) {
         text += "已结束。";
@@ -76,7 +71,7 @@ void RegisterTimerTools(Registry& registry) {
                  T().Start(seconds, task);
                  return Result::Ok(
                      "好的，" + task + "开始计时，" + TimerApp::FormatSpokenDuration(seconds) +
-                     "后提醒你。提示：后续每次收到「计时器快到了」「计时器到了」「计时器超时了」"
+                     "后提醒你。提示：后续每次收到「计时器到了」「计时器超时了」"
                      "都是新的设备到点事件，必须再次调用 self.timer.status 获取最新状态并播报。");
              }});
 
@@ -109,7 +104,7 @@ void RegisterTimerTools(Registry& registry) {
                 }
                 music::MusicApp::Get().EndDuck();
                 return Result::Ok("好的，已延长 " + TimerApp::FormatSpokenDuration(seconds) +
-                                  "，重新开始倒计时。提示：下次再收到「计时器快到了」「计时器到了」"
+                                  "，重新开始倒计时。提示：下次再收到「计时器到了」"
                                   "「计时器超时了」"
                                   "说明延长后的新倒计时又到期了，必须再次调用 self.timer.status "
                                   "并提醒时间已到。");
@@ -128,8 +123,8 @@ void RegisterTimerTools(Registry& registry) {
     /* 原 get_status / query 合并 */
     registry.Add(
         Tool{"self.timer.status",
-             "查询当前计时器最新实时状态（任务名、剩余时间、即将结束/已结束/已超时）。"
-             "重要：「计时器快到了」「计时器到了」「计时器超时了」均是设备硬件自动发出的新事件，"
+             "查询当前计时器最新实时状态（任务名、剩余时间、已结束/已超时）。"
+             "重要：「计时器到了」「计时器超时了」均是设备硬件自动发出的新事件，"
              "无论之前是否延长过，每次收到都必须重新调用本工具并严格按返回内容语音提醒用户。",
              {},
              [](const Args&) -> Result { return Result::Ok(StatusText(T().Get())); }});

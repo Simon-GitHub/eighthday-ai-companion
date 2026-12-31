@@ -658,7 +658,8 @@ private:
                 if (display_ != nullptr) {
                     display_->SetUIRotationQuadrant(tracker.quadrant());
                 }
-                /* 通知应用层：计时器页可见时按方向自动设置并开始 5/10/20/40 分钟倒计时 */
+                /* 通知应用层：计时器页可见时按方向自动设置并开始预设时长的倒计时
+                 * （时长在设置页配置，默认 5/10/20/40 分钟） */
                 AppUi::OnGravityOrientationChanged(tracker.quadrant());
             }
             /* 平放手势：正面朝上暂停倒计时，正面朝下取消倒计时。 */
@@ -670,7 +671,7 @@ private:
                 AppUi::OnGravityFlatGesture(flat == GravityFlatTracker::kFaceUp);
             }
             /* 平放后重新直立：上报当前直立方向，供应用层继续已暂停的倒计时
-             * 或按该方向重新设置并开始倒计时。 */
+             * 或按该方向重新设置并开始倒计时；正面朝下取消后的抑制由应用层处理。 */
             if (awaiting_upright_after_flat && !flat_tracker.flat() && tracker.upright()) {
                 awaiting_upright_after_flat = false;
                 ESP_LOGI(TAG, "Gravity upright after flat -> %d deg", tracker.quadrant() * 90);

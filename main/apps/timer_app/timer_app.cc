@@ -37,13 +37,6 @@ TimerApp::TimerApp() {
     }
 #endif
 
-    esp_timer_create_args_t warn_args = {};
-    warn_args.callback = &TimerApp::OnWarnTimer;
-    warn_args.arg = this;
-    warn_args.dispatch_method = ESP_TIMER_TASK;
-    warn_args.name = "timer_warn";
-    ESP_ERROR_CHECK(esp_timer_create(&warn_args, &warn_timer_));
-
     esp_timer_create_args_t finish_args = {};
     finish_args.callback = &TimerApp::OnFinishTimer;
     finish_args.arg = this;
@@ -67,15 +60,6 @@ TimerApp::TimerApp() {
             Application::GetInstance().GetAudioService().PlayBeep(3);
         });
     };
-    warning_handler_ = [](const std::string& text, int) {
-        Application& app = Application::GetInstance();
-        app.Schedule([text, &app]() {
-            app.Alert("即将结束", text.c_str(), "neutral", Lang::Sounds::OGG_POPUP);
-            // 云端 listen/detect 仅接受唤醒词级别的短文本，触发后由大模型调 self.timer.status
-            // 获取详情播报。
-            app.PromptVoice("计时器快到了", false);
-        });
-    };
     reminder_handler_ = [](const std::string& text, int count) {
         Application& app = Application::GetInstance();
         app.Schedule([text, count, &app]() {
@@ -88,17 +72,11 @@ TimerApp::TimerApp() {
 #else
     // PC 模拟器：由 main.cpp 注入 AudioManager/SimLog 行为。
     finish_handler_ = []() {};
-    warning_handler_ = nullptr;
     reminder_handler_ = nullptr;
 #endif
 }
 
 TimerApp::~TimerApp() {
-    if (warn_timer_ != nullptr) {
-        esp_timer_stop(warn_timer_);
-        esp_timer_delete(warn_timer_);
-        warn_timer_ = nullptr;
-    }
     if (finish_timer_ != nullptr) {
         esp_timer_stop(finish_timer_);
         esp_timer_delete(finish_timer_);
@@ -120,9 +98,6 @@ int64_t TimerApp::RemainingUsLocked() const {
 }
 
 void TimerApp::StopRunningTimersLocked() {
-    if (warn_timer_ != nullptr) {
-        esp_timer_stop(warn_timer_);
-    }
     if (finish_timer_ != nullptr) {
         esp_timer_stop(finish_timer_);
     }
@@ -135,16 +110,6 @@ void TimerApp::ArmTimersLocked() {
         remaining_us = 1000;  // 已到期：尽快交给回调处理
     }
     esp_timer_start_once(finish_timer_, static_cast<uint64_t>(remaining_us));
-
-    /* 剩余 10% 预警：总时长 >= 20 秒且尚未预警过时，在剩余 max(5秒, 总时长*10%) 时触发一次。 */
-    if (reminder_enabled_ && !warned_ && total_seconds_ >= 20) {
-        const int warn_left_s = std::max(5, total_seconds_ / 10);
-        const int64_t warn_left_us = static_cast<int64_t>(warn_left_s) * kUsPerSecond;
-        if (remaining_us > warn_left_us + 500000LL) {
-            const int64_t delay_us = remaining_us - warn_left_us;
-            esp_timer_start_once(warn_timer_, static_cast<uint64_t>(delay_us));
-        }
-    }
 }
 
 void TimerApp::CancelReminderLocked() {
@@ -171,7 +136,6 @@ bool TimerApp::SetDuration(int seconds) {
     total_seconds_ = clamped;
     paused_remaining_us_ = static_cast<int64_t>(clamped) * kUsPerSecond;
     finished_ = false;
-    warned_ = false;
     active_ = false;
     CancelReminderLocked();
     ++revision_;
@@ -193,7 +157,6 @@ void TimerApp::Start(int seconds, const std::string& task_name) {
     running_ = true;
     active_ = true;
     finished_ = false;
-    warned_ = false;
     paused_remaining_us_ = static_cast<int64_t>(total_seconds_) * kUsPerSecond;
     deadline_us_ = esp_timer_get_time() + paused_remaining_us_;
     ArmTimersLocked();
@@ -240,7 +203,6 @@ void TimerApp::Stop() {
     running_ = false;
     active_ = false;
     finished_ = false;
-    warned_ = false;
     paused_remaining_us_ = static_cast<int64_t>(total_seconds_) * kUsPerSecond;
     ++revision_;
     ESP_LOGI(kTag, "Stopped, reset to %d s", total_seconds_);
@@ -263,28 +225,24 @@ bool TimerApp::Extend(int seconds) {
     std::lock_guard<std::mutex> lock(mutex_);
     const int clamped = std::clamp(seconds, kMinSeconds, kMaxSeconds);
     if (reminding_ || finished_) {
-        /* 到期后说「延长 X 分钟」：取消提醒，重新开始一段任务并重新启用 10% 预警 */
+        /* 到期后说「延长 X 分钟」：取消提醒，重新开始一段新任务 */
         CancelReminderLocked();
         finished_ = false;
-        warned_ = false;
-        active_ = true;
+            active_ = true;
         running_ = true;
         total_seconds_ = clamped;
         paused_remaining_us_ = static_cast<int64_t>(clamped) * kUsPerSecond;
         deadline_us_ = esp_timer_get_time() + paused_remaining_us_;
         ArmTimersLocked();
     } else if (running_) {
-        warned_ = false;
-        total_seconds_ = std::min(total_seconds_ + clamped, kMaxSeconds);
+            total_seconds_ = std::min(total_seconds_ + clamped, kMaxSeconds);
         deadline_us_ += static_cast<int64_t>(clamped) * kUsPerSecond;
         ArmTimersLocked();
     } else if (active_) {
-        warned_ = false;
-        total_seconds_ = std::min(total_seconds_ + clamped, kMaxSeconds);
+            total_seconds_ = std::min(total_seconds_ + clamped, kMaxSeconds);
         paused_remaining_us_ += static_cast<int64_t>(clamped) * kUsPerSecond;
     } else {
-        warned_ = false;
-        total_seconds_ = clamped;
+            total_seconds_ = clamped;
         paused_remaining_us_ = static_cast<int64_t>(clamped) * kUsPerSecond;
     }
     ++revision_;
@@ -299,7 +257,6 @@ void TimerApp::AcknowledgeReminder() {
     running_ = false;
     active_ = false;
     finished_ = false;
-    warned_ = false;
     paused_remaining_us_ = static_cast<int64_t>(total_seconds_) * kUsPerSecond;
     ++revision_;
     ESP_LOGI(kTag, "Reminder acknowledged, all future reminders cancelled");
@@ -325,7 +282,6 @@ TimerApp::Snapshot TimerApp::Get() const {
         snapshot.overdue_seconds = overdue_us > 0 ? static_cast<int>(overdue_us / kUsPerSecond) : 0;
     }
     snapshot.running = running_;
-    snapshot.warned = warned_;
     snapshot.finished = finished_;
     snapshot.reminding = reminding_;
     snapshot.reminder_count = reminder_count_;
@@ -382,11 +338,6 @@ void TimerApp::SetFinishHandler(FinishHandler handler) {
     finish_handler_ = std::move(handler);
 }
 
-void TimerApp::SetWarningHandler(WarningHandler handler) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    warning_handler_ = std::move(handler);
-}
-
 void TimerApp::SetReminderHandler(ReminderHandler handler) {
     std::lock_guard<std::mutex> lock(mutex_);
     reminder_handler_ = std::move(handler);
@@ -405,12 +356,6 @@ void TimerApp::SetReminderIntervalForTest(int seconds) {
     reminder_interval_seconds_ = seconds;
 }
 
-void TimerApp::OnWarnTimer(void* arg) {
-    if (arg != nullptr) {
-        static_cast<TimerApp*>(arg)->HandleWarn();
-    }
-}
-
 void TimerApp::OnFinishTimer(void* arg) {
     if (arg != nullptr) {
         static_cast<TimerApp*>(arg)->HandleFinish();
@@ -420,33 +365,6 @@ void TimerApp::OnFinishTimer(void* arg) {
 void TimerApp::OnRepeatTimer(void* arg) {
     if (arg != nullptr) {
         static_cast<TimerApp*>(arg)->HandleRepeat();
-    }
-}
-
-void TimerApp::HandleWarn() {
-    WarningHandler warn_handler;
-    std::string text;
-    int left_s = 0;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!running_ || warned_ || !reminder_enabled_) {
-            return;
-        }
-        warned_ = true;
-        const int64_t left_us = RemainingUsLocked();
-        left_s = static_cast<int>((left_us + kUsPerSecond - 1) / kUsPerSecond);
-        if (left_s <= 0) {
-            return;
-        }
-        warn_handler = warning_handler_;
-        const std::string task = task_name_.empty() ? "倒计时" : task_name_;
-        text = "计时器「" + task + "」快结束了，还剩 " + FormatSpokenDuration(left_s) +
-               "，请做好准备。";
-        ++revision_;
-    }
-    ESP_LOGI(kTag, "10%% warning triggered: %s", text.c_str());
-    if (warn_handler) {
-        warn_handler(text, left_s);
     }
 }
 
@@ -462,7 +380,6 @@ void TimerApp::HandleFinish() {
         StopRunningTimersLocked();
         running_ = false;
         finished_ = true;
-        warned_ = true;
         active_ = true;
         paused_remaining_us_ = 0;
         finish_time_us_ = esp_timer_get_time();
