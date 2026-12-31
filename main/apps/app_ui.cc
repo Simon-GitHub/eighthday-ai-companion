@@ -2786,6 +2786,8 @@ void OnTimerStartPause(lv_event_t*) {
     g_gravity_suppress_start.store(false, std::memory_order_release);
     if (snapshot.reminding) {
         timer.Start(snapshot.total_seconds, snapshot.task_name);
+        /* 本端已重新开始：丢弃挂起的到点语音提醒并断开云端对话 */
+        Application::GetInstance().EndVoiceSession();
     } else if (snapshot.running) {
         timer.Pause();
     } else if (snapshot.active && snapshot.remaining_seconds > 0) {
@@ -2802,6 +2804,8 @@ void OnTimerReset(lv_event_t*) {
     if (timer.Get().reminding) {
         timer.AcknowledgeReminder();
         music::MusicApp::Get().EndDuck();
+        /* 本端已关闭计时器：丢弃挂起的到点语音提醒并断开云端对话，小智不再回应 */
+        Application::GetInstance().EndVoiceSession();
     } else {
         timer.Stop();
     }
@@ -5353,6 +5357,8 @@ void OnRingDismiss(lv_event_t*) {
         AlarmApp::GetInstance().DismissRinging();
     } else {
         TimerApp::GetInstance().AcknowledgeReminder();
+        /* 本端已关闭计时器：丢弃挂起的到点语音提醒并断开云端对话，小智不再回应 */
+        Application::GetInstance().EndVoiceSession();
     }
     music::MusicApp::Get().EndDuck();
     if (g_ring_modal != nullptr && lv_obj_is_valid(g_ring_modal)) {
@@ -7851,6 +7857,8 @@ void ApplyGravityFlatGesture(int face_up) {
         if (snapshot.reminding) {
             timer.AcknowledgeReminder();
             music::MusicApp::Get().EndDuck();
+            /* 本端已取消计时器：丢弃挂起的到点语音提醒并断开云端对话 */
+            Application::GetInstance().EndVoiceSession();
         } else {
             timer.Stop();
         }

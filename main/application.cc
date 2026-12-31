@@ -1200,6 +1200,10 @@ void Application::OnAlarmBeepStopped() {
 
 void Application::EndVoiceSession() {
     Schedule([this]() {
+        /* 丢弃响铃期间挂起的主动提醒（如已在本端确认关闭计时器，无需再唤起云端对话） */
+        has_pending_prompt_ = false;
+        pending_prompt_.clear();
+        pending_prompt_listen_ = false;
         const DeviceState state = GetDeviceState();
         if (state == kDeviceStateSpeaking) {
             AbortSpeaking(kAbortReasonNone);

@@ -138,7 +138,7 @@ public:
      * 倒计时“滴滴滴”响铃期间会先挂起（暂停），响铃结束后再补发最新一条。 */
     bool PromptVoice(const std::string& text, bool listen_after_reply = false);
     /* 立即中止当前播报/聆听并关闭语音通道，恢复待命（用于退出灵感盲盒等页面时干净断开语音交互）。
-     */
+     * 同时丢弃响铃期间挂起的主动提醒（本端已处理时无需再唤起云端对话）。 */
     void EndVoiceSession();
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
