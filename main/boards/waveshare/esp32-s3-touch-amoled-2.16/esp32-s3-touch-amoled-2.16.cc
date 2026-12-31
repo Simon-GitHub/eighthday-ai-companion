@@ -771,7 +771,12 @@ public:
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
         if (level != PowerSaveLevel::LOW_POWER) {
             power_save_timer_->WakeUp();
-            Application::GetInstance().Schedule([this]() { NoteActivity(); });
+            Application::GetInstance().Schedule([this]() {
+                /* 主动播报/语音对话需要性能档时同步点亮屏幕并恢复语音唤醒，
+                 * 否则息屏期间到点提醒只有声音、唤醒词仍关闭，无法语音操作。 */
+                WakeScreen("activity");
+                NoteActivity();
+            });
         }
         WifiBoard::SetPowerSaveLevel(level);
     }
