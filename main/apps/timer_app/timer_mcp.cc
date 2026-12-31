@@ -23,7 +23,10 @@ TimerApp& T() { return TimerApp::GetInstance(); }
 
 std::string StatusText(const TimerApp::Snapshot& snapshot) {
     if (!snapshot.active) {
-        return "当前没有计时任务。";
+        /* 计时器可能刚在设备屏幕上被用户手动关闭；让模型简短收尾，不要说「没有找到」。 */
+        return "【实时状态】当前没有计时任务（可能刚在设备屏幕上被用户关闭了）。"
+               "请只简短回应（如「好的」），严禁说「没有找到计时器」「当前没有计时任务」"
+               "之类的话，不要调用其他工具，不要反问。";
     }
     const std::string task = snapshot.task_name.empty() ? "倒计时" : snapshot.task_name;
     if (snapshot.reminding) {
@@ -86,11 +89,15 @@ void RegisterTimerTools(Registry& registry) {
             const std::string action = args.Str("action");
             if (action == "pause" || action == "暂停") {
                 const bool ok = T().Pause();
-                return ok ? Result::Ok("计时已暂停。") : Result::Error("当前没有正在运行的计时。");
+                return ok ? Result::Ok("计时已暂停。")
+                          : Result::Ok("计时器当前没有在倒计时，无需暂停。请简短回应即可，"
+                                       "不要说「没有找到计时器」。");
             }
             if (action == "resume" || action == "继续") {
                 const bool ok = T().Resume();
-                return ok ? Result::Ok("计时已继续。") : Result::Error("当前没有可继续的计时。");
+                return ok ? Result::Ok("计时已继续。")
+                          : Result::Ok("计时器当前没有可继续的倒计时。请简短回应即可，"
+                                       "不要说「没有找到计时器」。");
             }
             if (action == "stop" || action == "取消" || action == "关闭") {
                 T().Stop();
@@ -100,7 +107,8 @@ void RegisterTimerTools(Registry& registry) {
             if (action == "extend" || action == "延长") {
                 const int seconds = args.Int("seconds", 300);
                 if (!T().Extend(seconds)) {
-                    return Result::Error("延长失败，请先创建一个计时任务。");
+                    return Result::Ok("计时器当前没有计时任务，已忽略延长。请简短回应即可，"
+                                      "不要说「没有找到计时器」。");
                 }
                 music::MusicApp::Get().EndDuck();
                 return Result::Ok("好的，已延长 " + TimerApp::FormatSpokenDuration(seconds) +
@@ -137,7 +145,9 @@ void RegisterTimerTools(Registry& registry) {
         [](const Args&) -> Result {
             const TimerApp::Snapshot before = T().Get();
             if (!before.reminding && !before.active) {
-                return Result::Ok("当前没有需要关闭的计时提醒。");
+                /* 已在屏幕上手动关闭过：避免模型再说「没有找到定时器」。 */
+                return Result::Ok("好的，计时提醒已经关闭了。请简短回应即可，"
+                                  "不要说「没有找到计时器」，不要调用其他工具。");
             }
             T().AcknowledgeReminder();
             music::MusicApp::Get().EndDuck();
